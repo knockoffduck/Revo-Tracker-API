@@ -133,4 +133,42 @@ describe("alert delivery", () => {
 
         await resolveAlert("test.escape");
     });
+
+    test("skips Telegram for muted keys but not for everything else", async () => {
+        process.env.ALERTS_MUTE = "test.muted";
+        try {
+            await sendAlert({
+                key: "test.muted",
+                severity: "error",
+                title: "Scheduled snapshot run failed",
+            });
+            expect(sent).toHaveLength(0);
+
+            // A muted failure must not resurface as a recovery notice later.
+            await resolveAlert("test.muted");
+            expect(sent).toHaveLength(0);
+
+            await sendAlert({
+                key: "test.other",
+                severity: "error",
+                title: "Cookie refresh failed",
+            });
+            expect(sent).toHaveLength(1);
+            await resolveAlert("test.other");
+        } finally {
+            delete process.env.ALERTS_MUTE;
+        }
+    });
+
+    test("mutes every key with a * wildcard", async () => {
+        process.env.ALERTS_MUTE = " * ";
+        try {
+            await sendAlert({ key: "test.wildcard", severity: "warning", title: "anything" });
+            expect(sent).toHaveLength(0);
+            await resolveAlert("test.wildcard");
+            expect(sent).toHaveLength(0);
+        } finally {
+            delete process.env.ALERTS_MUTE;
+        }
+    });
 });

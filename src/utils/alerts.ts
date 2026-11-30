@@ -10,6 +10,11 @@
  *
  * Set `TELEGRAM_BOT_TOKEN` + `TELEGRAM_USER_ID` to deliver. Without them alerts
  * still reach stdout/`/admin/logs/stream` — they just never leave the box.
+ *
+ * Set `ALERTS_MUTE="scheduler.stats,scrape.fetch"` (or `*`) to silence a known,
+ * already-tracked failure for a while. Muted alerts still reach the logs and
+ * still track occurrences — only Telegram delivery, including the recovery
+ * notice, is skipped.
  */
 
 import axios from "axios";
@@ -261,6 +266,19 @@ export const setAlertTransport = (next: AlertTransport | null): void => {
 
 // ── Dedupe / escalation state ───────────────────────────────────────────────
 
+/**
+ * Keys the operator muted on purpose, e.g. while a known outage is being
+ * tracked elsewhere. Read per call so it can be flipped without new code.
+ */
+const isMuted = (key: string): boolean => {
+	const muted = (process.env.ALERTS_MUTE ?? "")
+		.split(",")
+		.map((entry) => entry.trim())
+		.filter(Boolean);
+
+	return muted.includes("*") || muted.includes(key);
+};
+
 interface AlertState {
 	title: string;
 	occurrences: number;
@@ -307,6 +325,11 @@ export const sendAlert = async (options: AlertOptions): Promise<void> => {
 		if (severity === "error") console.error(headline);
 		else console.warn(headline);
 
+		if (isMuted(key)) {
+			console.warn(`[Alert] ${key}: Telegram muted by ALERTS_MUTE (${occurrences} occurrences)`);
+			return;
+		}
+
 		if (suppressed) {
 			console.warn(
 				`[Alert] ${key}: Telegram suppressed (${occurrences} occurrences, last sent ${formatDuration(now - lastSentAt)} ago, window ${formatDuration(cooldownMs)})`,
@@ -333,7 +356,9 @@ export const resolveAlert = async (key: string): Promise<void> => {
 
 		const downtime = formatDuration(Date.now() - state.firstAt);
 		const runs = `${state.occurrences} failing ${state.occurrences === 1 ? "attempt" : "attempts"}`;
-		console.log(`[Alert] RESOLVED ${key}: ${state.title} (${downtime}, ${runs})`);
+		console.log(`[Alert] RESOLVED ${key}: ${state.title} (${downtime}, ${runs})${isMuted(key) ? " — Telegram muted by ALERTS_MUTE" : ""}`);
+
+		if (isMuted(key)) return;
 
 		const message = [
 			`✅ <b>RESOLVED: ${escapeHtml(state.title)}</b>`,
