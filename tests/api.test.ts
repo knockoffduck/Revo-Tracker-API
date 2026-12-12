@@ -1,9 +1,8 @@
 import { describe, expect, test, mock, beforeEach } from "bun:test";
-import app from "../src/index";
 
 // Mock MySQL client so dual writes are skipped in these tests.
 mock.module("../src/db/database", () => ({
-    sqlDb: null,
+    isSqlMirrorEnabled: () => false, noteSqlMirrorError: () => {}, sqlDb: null,
 }));
 
 // Mock PocketBase client
@@ -58,6 +57,13 @@ mock.module("../src/utils/database", () => {
 
     return {
         pb: {
+            createBatch() {
+                const rows: Record<string, unknown>[] = [];
+                return {
+                    collection: () => ({ create: (row: Record<string, unknown>) => rows.push(row) }),
+                    async send() { for (const row of rows) void row; },
+                };
+            },
             collection: mock((name: string) => collectionMock(name)),
             authStore: { isValid: true },
         },
@@ -98,6 +104,7 @@ mock.module("axios", () => {
 // Mock trend agent module
 mock.module("../src/agents/trendAgent", () => {
     return {
+        generateTrendsForGyms: mock(async () => ({ success: true, gymsProcessed: 1, errors: [] })),
         runTrendAgent: mock(async (lookbackDays: number) => {
             return {
                 success: true,
@@ -134,6 +141,7 @@ mock.module("../src/agents/trendAgent", () => {
     };
 });
 
+const { default: app } = await import("../src/index");
 describe("API Endpoint Tests", () => {
     test("GET / should return 'API Home'", async () => {
         const req = new Request("http://localhost/");

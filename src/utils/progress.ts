@@ -76,7 +76,8 @@ declare global {
 	var __revoProgressBus: Bus | undefined;
 }
 
-export const progressBus: Bus = globalThis.__revoProgressBus ?? (globalThis.__revoProgressBus = new Bus());
+globalThis.__revoProgressBus ??= new Bus();
+export const progressBus: Bus = globalThis.__revoProgressBus;
 
 /**
  * Subscribe to events for a single operation. Returns the subscriber handle

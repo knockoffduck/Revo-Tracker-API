@@ -13,6 +13,7 @@ import { resolveAlert, sendAlert } from "./alerts";
 
 const STAGE_REGEX = /^\s*\[(FETCH|PARSE|DB|COOKIES|Details|TrendAgent|StatAudit)\]\s*(.*)$/;
 
+// biome-ignore lint/suspicious/noControlCharactersInRegex: strip terminal escape sequences from logs
 const ANSI_REGEX = /\x1b\[[0-9;]*m/g;
 
 type LogLevel = "info" | "warn" | "error" | "success" | "debug" | "stdout" | "stderr";
@@ -97,8 +98,9 @@ export async function runScript(script: ScriptId, options: ScriptOptions = {}): 
 				if (done) break;
 				const text = decoder.decode(value, { stream: true });
 				buffer += text;
-				let idx;
-				while ((idx = buffer.indexOf("\n")) !== -1) {
+				while (true) {
+					const idx = buffer.indexOf("\n");
+					if (idx === -1) break;
 					const rawLine = buffer.slice(0, idx);
 					buffer = buffer.slice(idx + 1);
 					const line = stripAnsi(rawLine).trimEnd();

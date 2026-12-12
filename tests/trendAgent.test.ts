@@ -40,7 +40,7 @@ mock.module("../src/db/database", () => {
             internalQueryResult = result;
         },
     };
-    return { sqlDb: mockDb };
+    return { isSqlMirrorEnabled: () => true, noteSqlMirrorError: () => {}, sqlDb: mockDb };
 });
 
 // Mock the PocketBase client
@@ -88,12 +88,14 @@ mock.module("../src/utils/database", () => {
 
     return {
         pb: {
+            filter: (query: string) => query,
             collection: mock((name: string) => collectionMock(name)),
             authStore: { isValid: true },
         },
         ensureAdminAuth: mock(async () => {}),
         invalidateAdminAuth: mock(() => {}),
         toPbDate: mock((d: Date) => d.toISOString()),
+        toSqlDate: (d: Date) => d.toISOString().slice(0,19).replace("T"," "),
         db: mockDb,
     };
 });
@@ -261,7 +263,7 @@ describe("TrendAgent Unit Tests", () => {
             
             // Let's refine the mock for this test
             setMockData([
-                { id: "gym-1", name: "Gym 1", timezone: "Australia/Perth" }
+                { id: "gym-1", name: "Gym 1", timezone: "Australia/Perth", created: new Date(Date.now() - 60000).toISOString(), count: 10 }
             ]);
 
             // We also need to mock (await trendAgent()).fetchGymData if we want to avoid actual lookback logic

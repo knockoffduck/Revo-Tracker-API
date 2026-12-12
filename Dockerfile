@@ -2,7 +2,7 @@
 FROM oven/bun:1-alpine AS deps
 
 WORKDIR /app
-COPY package.json ./
+COPY package.json bun.lockb ./
 
 # Install only production dependencies
 RUN bun install --frozen-lockfile --production
@@ -22,7 +22,7 @@ COPY . .
 # Non-root user for security
 RUN addgroup -g 1001 -S appgroup && \
     adduser  -u 1001 -S appuser -G appgroup && \
-    mkdir -p /app/logs /app/Scraper && \
+    mkdir -p /app/logs/rollups /app/Scraper && \
     chown -R appuser:appgroup /app/logs /app/Scraper
 USER appuser
 

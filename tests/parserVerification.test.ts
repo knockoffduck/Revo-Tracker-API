@@ -45,7 +45,7 @@ mock.module("axios", () => ({
     },
 }));
 
-mock.module("../src/db/database", () => ({ sqlDb: null }));
+mock.module("../src/db/database", () => ({ isSqlMirrorEnabled: () => false, noteSqlMirrorError: () => {}, sqlDb: null }));
 
 // PocketBase stand-in: knows which gyms exist, records what the scrape writes.
 let gymRecords: Record<string, unknown>[] = [];
@@ -58,6 +58,13 @@ mock.module("../src/utils/database", () => {
 
     return {
         pb: {
+            createBatch() {
+                const rows: Record<string, unknown>[] = [];
+                return {
+                    collection: () => ({ create: (row: Record<string, unknown>) => rows.push(row) }),
+                    async send() { for (const row of rows) countCreates.push(row); },
+                };
+            },
             collection: (name: string) => ({
                 // Honour the one filter the code relies on to tell a deactivated gym
                 // from the ones being tracked.

@@ -1,3 +1,4 @@
+import { observe } from "./metrics";
 import "dotenv/config";
 import PocketBase from "pocketbase";
 import { resolveAlert, sendAlert } from "./alerts";
@@ -20,6 +21,15 @@ export const pb = new PocketBase(POCKETBASE_URL);
  * Nothing here ever cancels deliberately, so there is no behaviour to preserve.
  */
 pb.autoCancellation(false);
+pb.beforeSend = (url, options) => {
+	const send = options.fetch ?? fetch;
+	options.fetch = async (input, init) => {
+		const start = performance.now();
+		try { return await send(input, init); }
+		finally { observe("pocketbase.request", performance.now() - start); }
+	};
+	return { url, options };
+};
 
 /**
  * Drop the cached superuser token so the next `ensureAdminAuth()` authenticates
@@ -95,7 +105,7 @@ setInterval(async () => {
 			hint: "verify the superuser credentials in the deployed environment; every privileged read and write fails until this recovers",
 		});
 	}
-}, 24 * 60 * 60 * 1000);
+}, 24 * 60 * 60 * 1000).unref();
 
 // Attempt initial auth on startup, but do not block server boot.
 ensureAdminAuth().catch((err) => {

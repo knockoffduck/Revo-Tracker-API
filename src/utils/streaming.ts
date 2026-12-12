@@ -76,7 +76,7 @@ export async function streamingLatestStats() {
 	emit({ type: "progress", phase: "fetching", percent: 50 });
 	await ensureAdminAuth();
 	const latestPage = await pb.collection("Revo_Gym_Count").getList(1, 1, {
-		sort: "-created",
+		sort: "-created", fields: "created", skipTotal: true,
 	});
 	const latestTime = latestPage.items[0]?.created;
 	if (!latestTime) {
@@ -84,9 +84,8 @@ export async function streamingLatestStats() {
 		emit({ type: "done" });
 		return;
 	}
-	const minutePrefix = latestTime.slice(0, 16);
 	const data = await pb.collection("Revo_Gym_Count").getFullList({
-		filter: `created>='${minutePrefix}:00' && created<='${minutePrefix}:59'`,
+		filter: `created='${latestTime}'`,
 		sort: "-percentage",
 		batch: 200,
 	});

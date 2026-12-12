@@ -1,9 +1,11 @@
 {
   "name": "revo-tracker-api",
   "scripts": {
+    "lint": "biome lint src scripts tests",
+    "typecheck": "tsc --noEmit",
     "dev": "bun run --hot src/index.ts",
     "start": "bun run src/index.ts",
-    "test": "bun test",
+    "test": "bun test --isolate",
     "audit:dropouts": "bun run scripts/repair-gym-dropouts.ts",
     "archive:gym-count": "bun run scripts/archive-gym-count.ts",
     "purge:non-gyms": "bun run scripts/purge-non-gyms.ts"
@@ -19,7 +21,9 @@
     "pocketbase": "^0.27.0"
   },
   "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
     "@types/bun": "latest",
-    "tsx": "^4.21.0"
+    "tsx": "^4.21.0",
+    "typescript": "~6.0.3"
   }
 }

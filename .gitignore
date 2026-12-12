@@ -5,3 +5,5 @@ node_modules/
 
 # runtime cache for the gym directory (regenerated daily)
 logs/open_gyms.json
+
+logs/rollups/

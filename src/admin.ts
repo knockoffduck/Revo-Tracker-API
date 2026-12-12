@@ -11,6 +11,7 @@
  * or ?token=... query.
  */
 
+import { metrics } from "./utils/metrics";
 import { Hono } from "hono";
 import { file } from "bun";
 import { readdir, readFile, stat } from "node:fs/promises";
@@ -73,6 +74,8 @@ app.use("*", async (c, next) => {
 	}
 	await next();
 });
+
+app.get("/admin/performance", c => isAuthorized(c.req.raw) ? c.json(metrics()) : c.json({ error: "Unauthorized" }, 401));
 
 // ============ Log access ============
 
@@ -161,11 +164,11 @@ declare global {
 	var __revoServerLogListeners: Set<(entry: ServerLogEntry) => void> | undefined;
 }
 
-const serverLogListeners: Set<(entry: ServerLogEntry) => void> =
-	globalThis.__revoServerLogListeners ??
-	(globalThis.__revoServerLogListeners = new Set());
+globalThis.__revoServerLogListeners ??= new Set();
+const serverLogListeners = globalThis.__revoServerLogListeners;
 
 const STAGE_REGEX = /^\s*\[(FETCH|PARSE|DB|COOKIES|Details|TrendAgent|StatAudit)\]\s*(.*)$/;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: strip terminal escape sequences from logs
 const ANSI_REGEX = /\x1b\[[0-9;]*m/g;
 
 function broadcastServerLog(entry: ServerLogEntry) {

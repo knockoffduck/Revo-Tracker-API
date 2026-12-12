@@ -11,6 +11,7 @@
  * Optimization: Batch processing per gym to reduce memory usage and query load.
  */
 
+import { rollingTrends } from "./rolling";
 import { pb, ensureAdminAuth, toSqlDate } from "../utils/database";
 import { isSqlMirrorEnabled, noteSqlMirrorError, sqlDb } from "../db/database";
 import { gymTrendCache } from "../db/schema";
@@ -111,7 +112,7 @@ const getFormatter = (timeZone: string): Intl.DateTimeFormat => {
 			weekday: "short",
 			hour: "numeric",
 			minute: "numeric",
-			hour12: false,
+			hourCycle: "h23",
 		});
 		formatterCache.set(timeZone, fmt);
 	}
@@ -145,14 +146,19 @@ export const getLocalTimeParts = (dateStr: string, timeZone: string) => {
 export const fetchGymData = async (gymId: string, lookbackDays: number = DEFAULT_LOOKBACK_DAYS) => {
 	const lookbackDate = new Date();
 	lookbackDate.setDate(lookbackDate.getDate() - lookbackDays);
-	const lookbackIso = lookbackDate.toISOString();
+	return readRange(gymId, lookbackDate.getTime(), Date.now());
+};
+
+const readRange = async (gymId: string, start: number, end: number) => {
+	const lookbackIso = new Date(start).toISOString().replace("T", " ");
 
 	await ensureAdminAuth();
 	const records = await pb.collection("Revo_Gym_Count").getFullList<{
 		created: string;
 		count: number;
 	}>({
-		filter: `gym_id='${gymId}' && created>='${lookbackIso}'`,
+		filter: `gym_id='${gymId}' && created>='${lookbackIso}' && created<'${new Date(end).toISOString().replace("T", " ")}'`,
+		fields: "created,count",
 		sort: "created",
 		batch: 500,
 	});
@@ -235,7 +241,8 @@ export const formatTrendDataForDay = (
 export const upsertTrendCache = async (
 	gymId: string,
 	dayOfWeek: number,
-	trendData: TimeSlotAverage[]
+	trendData: TimeSlotAverage[],
+	week?: Map<number, string>,
 ): Promise<void> => {
 	const now = new Date();
 	const updatedAt = now.toISOString();
@@ -244,9 +251,10 @@ export const upsertTrendCache = async (
 	const updatedAtSql = toSqlDate(now);
 
 	await ensureAdminAuth();
-	const existing = await pb.collection("gym_trend_cache").getList(1, 1, {
-		filter: `gym_id='${gymId}' && day_of_week=${dayOfWeek}`,
-	});
+	const existingId = week ? week.get(dayOfWeek) :
+		(await pb.collection("gym_trend_cache").getList(1, 1, {
+			filter: `gym_id='${gymId}' && day_of_week=${dayOfWeek}`, skipTotal: true,
+		})).items[0]?.id;
 
 	const payload = {
 		gym_id: gymId,
@@ -255,8 +263,8 @@ export const upsertTrendCache = async (
 		updated_at: updatedAt,
 	};
 
-	if (existing.items.length > 0) {
-		await pb.collection("gym_trend_cache").update(existing.items[0].id, payload);
+	if (existingId) {
+		await pb.collection("gym_trend_cache").update(existingId, payload);
 	} else {
 		await pb.collection("gym_trend_cache").create(payload);
 	}
@@ -319,18 +327,24 @@ export const processGymTrends = async (
 	lookbackDays: number = DEFAULT_LOOKBACK_DAYS,
 ): Promise<{ success: true } | { success: false; error: string }> => {
 	try {
-		const records = await fetchGymData(gym.id, lookbackDays);
-
-		if (records.length === 0) {
-			return { success: false, error: `No data for ${gym.name} (${gym.id})` };
-		}
-
-		const dayTrends = calculateTrends(records, gym.timezone);
+		const end = Date.now();
+		if (!Number.isInteger(lookbackDays) || lookbackDays < 1 || lookbackDays > 3660)
+			throw new Error("Lookback must be 1–3660 days");
+		const { rows, trends: dayTrends } = await rollingTrends(
+			`v1-${gym.id}-${gym.timezone}-${SLOT_DURATION_MINUTES}`, end - lookbackDays * 86400000, end,
+			(from, until) => readRange(gym.id, from, until),
+			records => calculateTrends(records, gym.timezone),
+		);
+		if (!rows) return { success: false, error: `No data for ${gym.name} (${gym.id})` };
+		const existing = await pb.collection("gym_trend_cache").getFullList({
+			filter: `gym_id='${gym.id}'`, fields: "id,day_of_week",
+		});
+		const week = new Map(existing.map(row => [Number(row.day_of_week), row.id]));
 
 		for (let dayOfWeek = 0; dayOfWeek < 7; dayOfWeek++) {
 			const dayData = dayTrends.get(dayOfWeek);
 			const formattedData = formatTrendDataForDay(dayData);
-			await upsertTrendCache(gym.id, dayOfWeek, formattedData);
+			await upsertTrendCache(gym.id, dayOfWeek, formattedData, week);
 		}
 
 		return { success: true };
@@ -465,7 +479,8 @@ export const getGymTrends = async (gymId: string): Promise<DayTrendData[]> => {
 		day_of_week: number;
 		trend_data: unknown;
 	}>({
-		filter: `gym_id='${gymId}'`,
+		filter: pb.filter("gym_id={:id}", { id: gymId }),
+		fields: "day_of_week,trend_data",
 		batch: 50,
 	});
 

@@ -1,3 +1,6 @@
+import { readCache } from "./utils/readCache";
+import { observe } from "./utils/metrics";
+import { refreshReplay, replay } from "./agents/replay";
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { handleError, handleSuccess } from "./utils/handlers";
@@ -10,6 +13,27 @@ import { resolveAlert, sendAlert } from "./utils/alerts";
 import admin from "./admin";
 
 const app = new Hono();
+app.use("*", async (c, next) => {
+  const start = performance.now();
+  try { await next(); } finally {
+    observe("http." + (c.req.routePath || "unmatched"), performance.now() - start);
+    if (c.res.status >= 500) observe("http.errors");
+  }
+});
+
+let upstream: { reachable: boolean; checkedAt: string } | null = null;
+async function checkCounter() {
+  let reachable = false;
+  try {
+    const response = await fetch("https://revocentral.revofitness.com.au/portal/club-counter.php", {
+      signal: AbortSignal.timeout(8000),
+    });
+    reachable = response.status < 500;
+    await response.body?.cancel();
+  } catch { /* unreachable */ }
+  upstream = { reachable, checkedAt: new Date().toISOString() };
+}
+
 
 /** One-line summary of an endpoint's response body, for failure alerts. */
 const summarizeResponse = (body: string): string => {
@@ -242,6 +266,14 @@ app.get("/", (c) => {
   return c.text("API Home");
 });
 
+app.get("/gyms/counter-status", c => c.json(upstream));
+app.get("/gyms/replay", c => {
+  const result = replay();
+  observe(result ? "replay.hit" : "replay.miss");
+  c.header("Cache-Control", result ? "public, max-age=60" : "no-store");
+  return c.json(result, result ? 200 : 503);
+});
+
 app.get("/gyms/update", async (c) => {
   let data = await parseHTML();
   if (!isGymArray(data)) {
@@ -305,7 +337,7 @@ app.get("/gyms/stats/latest", async (c) => {
   try {
     await ensureAdminAuth();
     const latestPage = await pb.collection("Revo_Gym_Count").getList(1, 1, {
-      sort: "-created",
+      sort: "-created", fields: "created", skipTotal: true,
     });
     const latestTime = latestPage.items[0]?.created;
     if (!latestTime) {
@@ -314,9 +346,8 @@ app.get("/gyms/stats/latest", async (c) => {
       });
     }
 
-    const minutePrefix = latestTime.slice(0, 16);
     const latestData = await pb.collection("Revo_Gym_Count").getFullList({
-      filter: `created>='${minutePrefix}:00' && created<='${minutePrefix}:59'`,
+      filter: `created='${latestTime}'`,
       sort: "-percentage",
       batch: 200,
     });
@@ -342,7 +373,9 @@ app.get("/gyms/trends/generate", async (c) => {
 
   try {
     const { runTrendAgent } = await import("./agents/trendAgent");
-    const lookbackDays = Number(c.req.query("lookback")) || 90;
+    const lookbackDays = Number(c.req.query("lookback") ?? 90);
+    if (!Number.isInteger(lookbackDays) || lookbackDays < 1 || lookbackDays > 3660)
+      return handleError(c, { message: "Lookback must be 1–3660 days" }, 400);
 
     // Run in background
     isTrendGenerationRunning = true;
@@ -377,11 +410,15 @@ app.get("/gyms/trends/generate", async (c) => {
   }
 });
 
+const cachedGymTrends = readCache("trends", 60000, async id => {
+  const { getGymTrends } = await import("./agents/trendAgent");
+  return getGymTrends(id);
+});
+
 app.get("/gyms/trends/:gymId", async (c) => {
   try {
-    const { getGymTrends } = await import("./agents/trendAgent");
     const gymId = c.req.param("gymId");
-    const trends = await getGymTrends(gymId);
+    const trends = await cachedGymTrends(gymId);
 
     if (trends.length === 0) {
       return handleError(c, {
@@ -415,6 +452,10 @@ app.get("/gyms/trends", async (c) => {
 });
 
 if (import.meta.main) {
+  void checkCounter();
+  setInterval(checkCounter, 1800000);
+  void refreshReplay();
+  setInterval(refreshReplay, 60000);
   callEveryFiveMinutes();
   callEveryTwoDays();
   callArchiveWeekly();

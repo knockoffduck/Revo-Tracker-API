@@ -23,7 +23,7 @@ mock.module("axios", () => {
 
 // Mock MySQL client so dual writes are skipped in these tests.
 mock.module("../src/db/database", () => ({
-    sqlDb: null,
+    isSqlMirrorEnabled: () => false, noteSqlMirrorError: () => {}, sqlDb: null,
 }));
 
 const mockGyms = [

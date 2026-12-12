@@ -14,7 +14,7 @@ const mockDb = {
 
 // Mock the MySQL client
 mock.module("../src/db/database", () => ({
-    sqlDb: mockDb,
+    isSqlMirrorEnabled: () => true, noteSqlMirrorError: () => {}, sqlDb: mockDb,
 }));
 
 const mockEnsureAdminAuth = mock(async () => {});
@@ -34,6 +34,16 @@ const mockCreate = mock(async (payload: Record<string, unknown>) => {
 // Mock the PocketBase client with a fixed gym list
 mock.module("../src/utils/database", () => ({
     pb: {
+            createBatch() {
+                const rows: Record<string, unknown>[] = [];
+                return {
+                    collection: () => ({ create: (row: Record<string, unknown>) => rows.push(row) }),
+                    async send() {
+                        for (const row of rows) await createImpl(row);
+                        createdRows.push(...rows);
+                    },
+                };
+            },
         collection: mock(() => ({
             getFullList: mock(async () => [
                 { id: "test-gym", name: "Test Gym", postcode: 6000, active: true, area_size: 1000, address: "123 Test St", state: "WA", squat_racks: 0, timezone: "Australia/Perth" },
@@ -109,6 +119,18 @@ describe("Parser auth recovery", () => {
         expect(mockEnsureAdminAuth).toHaveBeenCalledTimes(2); // startup + after the rejection
 
         createImpl = async () => ({});
+    });
+
+    test("a failed second row leaves the previous snapshot intact", async () => {
+        const { insertGymStats } = await import("../src/utils/parser");
+        createdRows.length = 0;
+        createImpl = async row => {
+            if (row.gym_name === "Other Gym") throw new ClientResponseError({ status: 400 });
+        };
+        try {
+            await expect(insertGymStats(sampleGymData)).rejects.toThrow(/inserts failed/);
+            expect(createdRows).toHaveLength(0);
+        } finally { createImpl = async () => ({}); }
     });
 
     test("a run that writes nothing fails instead of reporting success", async () => {

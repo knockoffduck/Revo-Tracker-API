@@ -820,47 +820,9 @@ export const insertGymStats = async (gymData: GymInfo[]) => {
 		gymsByNormalizedName = buildGymsByNormalizedName(gymList);
 	}
 
-	let inserts = 0;
-
-	/** `null` on success, otherwise the error that made the write fail. */
-	type WriteFailure = { cause: unknown };
-
-	const insertOne = async (payload: Record<string, unknown>, label: string, retries = 2): Promise<WriteFailure | null> => {
-		let transientAttempts = 0;
-		let authAttempts = 0;
-
-		for (;;) {
-			try {
-				await pb.collection("Revo_Gym_Count").create(payload);
-				return null;
-			} catch (e: unknown) {
-				// The SDK re-wraps every transport/server failure as ClientResponseError.
-				const status = e instanceof ClientResponseError ? e.status : 0;
-
-				// Revoked superuser token (see invalidateAdminAuth): re-authenticate
-				// and retry the write once instead of failing for the rest of the run.
-				if ((status === 401 || status === 403) && authAttempts === 0) {
-					authAttempts++;
-					console.warn(`${STAGE.DB} ${STAGE.WARN} ${label}: ${describeError(e)} — re-authenticating`);
-					invalidateAdminAuth();
-					await ensureAdminAuth();
-					continue;
-				}
-
-				if (transientAttempts < retries && (status >= 500 || status === 429)) {
-					transientAttempts++;
-					await Bun.sleep(100 * transientAttempts);
-					continue;
-				}
-
-				console.error(`${STAGE.DB} ${STAGE.FAIL} Failed to insert ${label}: ${describeError(e)}`);
-				return { cause: e };
-			}
-		}
-	};
-
-	// Build all payloads, then insert sequentially (avoids SQLite write contention)
-	const payloads: { payload: Record<string, unknown>; label: string }[] = [];
+	// All rows share an exact UTC timestamp, the snapshot key. One transaction
+	// makes the previous snapshot visible until every row has committed.
+	const payloads: Record<string, unknown>[] = [];
 	for (const gym of gymData) {
 		const existingGym = gymsByNormalizedName.get(normalizeGymName(gym.name));
 		const canonicalName = existingGym?.name ?? gym.name;
@@ -870,27 +832,15 @@ export const insertGymStats = async (gymData: GymInfo[]) => {
 		const { memberRatio, percentage } = calculateGymRatios(canonicalSize, count);
 		const gymId = existingGym?.id ?? simpleIntegerHash(canonicalName + canonicalPostcode.toString()).toString();
 		payloads.push({
-			payload: {
-				id: generatePbId(),
-				created: currentTime,
-				count,
-				ratio: memberRatio,
-				gym_name: canonicalName,
-				percentage,
-				gym_id: gymId,
-				...(existingGym?.id ? { gym_id_rel: existingGym.id } : {}),
-			},
-			label: canonicalName,
+			id: generatePbId(),
+			created: currentTime,
+			count,
+			ratio: memberRatio,
+			gym_name: canonicalName,
+			percentage,
+			gym_id: gymId,
+			...(existingGym?.id ? { gym_id_rel: existingGym.id } : {}),
 		});
-	}
-
-	let attempted = 0;
-	const failures: { label: string; cause: unknown }[] = [];
-	for (const { payload, label } of payloads) {
-		attempted++;
-		const failure = await insertOne(payload, label);
-		if (failure) failures.push({ label, cause: failure.cause });
-		else inserts++;
 	}
 
 	const scrapedGymNames = new Set(gymData.map((g) => normalizeGymName(g.name)));
@@ -902,66 +852,54 @@ export const insertGymStats = async (gymData: GymInfo[]) => {
 			console.log(`${STAGE.DB}       - ${gym.name} (${gym.postcode})`);
 		}
 		const missingPayloads = missingGyms.map((gym) => ({
-			payload: {
-				id: generatePbId(),
-				created: currentTime,
-				count: 0,
-				ratio: 0,
-				gym_name: gym.name,
-				percentage: 0,
-				gym_id: gym.id,
-				gym_id_rel: gym.id,
-			} as Record<string, unknown>,
-			label: gym.name,
+			id: generatePbId(),
+			created: currentTime,
+			count: 0,
+			ratio: 0,
+			gym_name: gym.name,
+			percentage: 0,
+			gym_id: gym.id,
+			gym_id_rel: gym.id,
 		}));
-		for (const { payload, label } of missingPayloads) {
-			attempted++;
-			const failure = await insertOne(payload, label);
-			if (failure) failures.push({ label, cause: failure.cause });
-			else inserts++;
+		payloads.push(...missingPayloads);
+	}
+
+	const inserts = payloads.length;
+	if (!inserts) throw new Error("Empty snapshot");
+	for (let attempt = 0, refreshed = false; ; ) {
+		try {
+			const batch = pb.createBatch();
+			for (const payload of payloads) batch.collection("Revo_Gym_Count").create(payload);
+			await batch.send();
+			break;
+		} catch (error) {
+			const status = error instanceof ClientResponseError ? error.status : 0;
+			if (!refreshed && (status === 401 || status === 403)) {
+				refreshed = true;
+				invalidateAdminAuth();
+				await ensureAdminAuth();
+				continue;
+			}
+			// Reuse row IDs on retry, even when a response was lost after commit.
+			if ((status >= 500 || status === 429 || !status) && attempt++ < 2) {
+				await Bun.sleep(100 * attempt);
+				continue;
+			}
+			await sendAlert({
+				key: "write.snapshot", severity: "error",
+				title: "Snapshot transaction failed",
+				details: `${currentTime} — ${inserts} gyms: ${describeError(error)}`,
+				error, hint: "Check PocketBase batch limits and write permissions. Never split a snapshot.",
+			});
+			throw new Error(`Revo_Gym_Count inserts failed for snapshot ${currentTime}`, { cause: error });
 		}
 	}
-
-	// A snapshot that silently writes nothing is worse than a failed run: the
-	// site keeps serving stale numbers with no signal. Make both cases loud.
-	if (failures.length > 0) {
-		const causes = [...new Set(failures.map((failure) => describeError(failure.cause)))];
-		const authRelated = causes.some((cause) => /superuser|unauthenticated|HTTP 40[13]/.test(cause));
-		const listed = failures.slice(0, 8).map((failure) => failure.label).join(", ");
-
-		await sendAlert({
-			key: "write.snapshot",
-			severity: "error",
-			title:
-				failures.length === attempted
-					? `Snapshot wrote no rows — all ${attempted} inserts rejected`
-					: `Snapshot partially written — ${failures.length}/${attempted} inserts rejected`,
-			details: [
-				`Snapshot ${currentTime}`,
-				`Failed gyms: ${listed}${failures.length > 8 ? ` +${failures.length - 8} more` : ""}`,
-				causes.length > 1 ? `Other causes: ${causes.slice(1, 3).join(" | ")}` : null,
-			]
-				.filter((line): line is string => line !== null)
-				.join("\n"),
-			error: failures[0].cause,
-			hint: authRelated
-				? "the collector re-authenticates on 401/403 by itself; if it keeps failing, verify POCKETBASE_ADMIN_EMAIL/POCKETBASE_ADMIN_PASSWORD"
-				: "inspect the run output in the admin dashboard logs",
-		});
-	} else {
-		await resolveAlert("write.snapshot");
-	}
-
-	if (attempted > 0 && inserts === 0) {
-		throw new Error(
-			`All ${attempted} Revo_Gym_Count inserts failed for snapshot ${currentTime}`,
-		);
-	}
+	await resolveAlert("write.snapshot");
 
 	await insertGymStatsSql(gymData, currentTime, gymList, missingGyms);
 
 	// Persist session log
-	const logPath = "logs/updated_stats.json";
+	const logPath = process.env.SNAPSHOT_LOG_PATH ?? "logs/updated_stats.json";
 	let logs: any[] = [];
 	try {
 		const logContent = await file(logPath).text();
