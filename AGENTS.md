@@ -4,7 +4,7 @@
 **Purpose:** Scrapes live member counts from Revo Fitness gyms, stores historical data, and exposes an API.
 **Runtime:** Bun (JavaScript/TypeScript)
 **Framework:** Hono (lightweight web API)
-**Databases:** [PocketBase](https://pocketbase.io/) (primary) + optional MySQL (dual-write for legacy architecture)
+**Databases:** [PocketBase](https://pocketbase.io/) (primary) + optional MySQL (trend cache only)
 **Github:** `https://github.com/knockoffduck/Revo-Tracker-API`
 
 ---
@@ -22,7 +22,7 @@
     database.ts         # Optional MySQL Drizzle client
     schema.ts           # MySQL Drizzle schema for Revo_Gyms, Revo_Gym_Count, gym_trend_cache
   utils/
-    parser.ts           # Core scraping — fetch, cookie cycling, parse, dual DB write
+    parser.ts           # Core scraping — fetch, cookie cycling, parse, PocketBase write
     details.ts          # Scrapes individual gym pages for squat rack counts
     database.ts         # PocketBase admin client and helpers
     proxy.ts            # HTTP proxy with fallback logic (Webshare)
@@ -269,7 +269,7 @@ Deletes snapshots older than the retention window (`ARCHIVE_RETENTION_DAYS`, def
 | `POCKETBASE_URL` | Yes | PocketBase instance URL e.g. `https://pb.dvcklab.work` |
 | `POCKETBASE_ADMIN_EMAIL` | Yes | PocketBase admin email for privileged writes |
 | `POCKETBASE_ADMIN_PASSWORD` | Yes | PocketBase admin password |
-| `DATABASE_URL` | No | MySQL URL for dual writes to the legacy DB (e.g. `mysql://user:pass@host:3306/db`). Omit to write only to PocketBase. |
+| `DATABASE_URL` | No | MySQL URL for the optional trend cache mirror (e.g. `mysql://user:pass@host:3306/db`). Omit to write only to PocketBase. |
 | `PROXY_USERNAME` | No | Webshare proxy username |
 | `PROXY_PASSWORD` | No | Webshare proxy password |
 | `DOMAIN_NAME` | No | Proxy host e.g. `p.webshare.io` |

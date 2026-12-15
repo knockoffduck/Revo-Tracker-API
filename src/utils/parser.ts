@@ -2,9 +2,7 @@ import * as cheerio from "cheerio";
 import { ClientResponseError } from "pocketbase";
 import { GymInfo } from "./types";
 import { file } from "bun";
-import { pb, ensureAdminAuth, invalidateAdminAuth, toPbDate, toSqlDate } from "./database";
-import { isSqlMirrorEnabled, noteSqlMirrorError, sqlDb } from "../db/database";
-import { revoGyms, revoGymCount } from "../db/schema";
+import { pb, ensureAdminAuth, invalidateAdminAuth, toPbDate } from "./database";
 import { readString, simpleIntegerHash } from "./tools";
 import { normalizeGymName, filterTrackableClubs, gymRecordScore, resolveTimezone } from "./gymFilter";
 import { resolveClubGymName } from "./clubOverrides";
@@ -454,128 +452,6 @@ const calculateGymRatios = (size: number, count: number) => {
 	return { memberRatio, percentage };
 };
 
-// ---- MySQL dual-write helpers ----
-
-const insertGymStatsSql = async (
-	gymData: GymInfo[],
-	currentTime: string,
-	gymList: PbGym[],
-	missingGyms: PbGym[]
-) => {
-	if (!sqlDb || !isSqlMirrorEnabled()) return;
-
-	try {
-		const sqlTime = toSqlDate(new Date(currentTime));
-		const gymsByNormalizedName = buildGymsByNormalizedName(gymList);
-		const rows = [];
-
-		for (const gym of gymData) {
-			const existingGym = gymsByNormalizedName.get(normalizeGymName(gym.name));
-			const canonicalName = existingGym?.name ?? gym.name;
-			const canonicalPostcode = existingGym?.postcode || gym.postcode;
-			const canonicalSize = existingGym?.area_size || gym.size;
-			const count = gym.member_count > 0 ? gym.member_count : 0;
-			const { memberRatio, percentage } = calculateGymRatios(canonicalSize, count);
-			rows.push({
-				id: crypto.randomUUID(),
-				created: sqlTime,
-				count,
-				ratio: memberRatio,
-				gymName: canonicalName,
-				percentage,
-				gymId: existingGym?.id ?? simpleIntegerHash(canonicalName + canonicalPostcode.toString()).toString(),
-			});
-		}
-
-		for (const gym of missingGyms) {
-			rows.push({
-				id: crypto.randomUUID(),
-				created: sqlTime,
-				count: 0,
-				ratio: 0,
-				gymName: gym.name,
-				percentage: 0,
-				gymId: gym.id,
-			});
-		}
-
-		if (rows.length > 0) {
-			await sqlDb.insert(revoGymCount).values(rows);
-		}
-		await resolveAlert("mysql.write");
-	} catch (err) {
-		console.error(`${STAGE.DB} ${STAGE.FAIL} MySQL gym stats write failed:`, err);
-		noteSqlMirrorError(err);
-		await sendAlert({
-			key: "mysql.write",
-			severity: "warning",
-			title: "MySQL snapshot dual-write failed",
-			details: `Legacy Revo_Gym_Count rows for snapshot ${currentTime} were not written; PocketBase already holds the snapshot`,
-			error: err,
-			hint: "check DATABASE_URL and the MySQL host if the legacy database still matters",
-		});
-	}
-};
-
-const updateGymInfoSql = async (gymData: GymInfo[], currentTime: string, gymList: PbGym[]) => {
-	if (!sqlDb || !isSqlMirrorEnabled()) return;
-
-	try {
-		const sqlTime = toSqlDate(new Date(currentTime));
-		const gymsByNormalizedName = buildGymsByNormalizedName(gymList);
-
-		for (const gym of gymData) {
-			const existingGym = gymsByNormalizedName.get(normalizeGymName(gym.name));
-			const postcode = gym.postcode || existingGym?.postcode || 0;
-			const gymId = existingGym?.id ?? simpleIntegerHash((existingGym?.name ?? gym.name) + postcode.toString()).toString();
-			const info = {
-				id: gymId,
-				name: existingGym?.name ?? gym.name,
-				address: gym.address !== "Pending Update" ? gym.address : (existingGym?.address ?? gym.address),
-				postcode,
-				state: gym.state !== "Unknown" ? gym.state : (existingGym?.state ?? gym.state),
-				areaSize: gym.size || existingGym?.area_size || 0,
-				lastUpdated: sqlTime,
-				active: 1,
-				timezone: resolveTimezone(existingGym?.timezone, gym.state ?? existingGym?.state),
-				longitude: existingGym?.longitude ?? 0,
-				latitude: existingGym?.latitude ?? 0,
-				squatRacks: gym.squat_racks ?? existingGym?.Squat_Racks ?? 0,
-			};
-
-			await sqlDb
-				.insert(revoGyms)
-				.values(info)
-				.onDuplicateKeyUpdate({
-					set: {
-						name: info.name,
-						address: info.address,
-						postcode: info.postcode,
-						state: info.state,
-						areaSize: info.areaSize,
-						lastUpdated: info.lastUpdated,
-						active: info.active,
-						timezone: info.timezone,
-						longitude: info.longitude,
-						latitude: info.latitude,
-						squatRacks: info.squatRacks,
-					},
-				});
-		}
-	} catch (err) {
-		console.error(`${STAGE.DB} ${STAGE.FAIL} MySQL gym info write failed:`, err);
-		noteSqlMirrorError(err);
-		await sendAlert({
-			key: "mysql.write",
-			severity: "warning",
-			title: "MySQL gym metadata dual-write failed",
-			details: "Revo_Gyms upserts did not reach the legacy MySQL database",
-			error: err,
-			hint: "check DATABASE_URL and the MySQL host",
-		});
-	}
-};
-
 const extractClubCounts = ($: cheerio.CheerioAPI) => {
 	const scripts = $("script").map((_, el) => $(el).html() || "").get();
 
@@ -896,8 +772,6 @@ export const insertGymStats = async (gymData: GymInfo[]) => {
 	}
 	await resolveAlert("write.snapshot");
 
-	await insertGymStatsSql(gymData, currentTime, gymList, missingGyms);
-
 	// Persist session log
 	const logPath = process.env.SNAPSHOT_LOG_PATH ?? "logs/updated_stats.json";
 	let logs: any[] = [];
@@ -982,8 +856,6 @@ export const updateGymInfo = async (gymData: GymInfo[]) => {
 			}
 		}
 	}
-
-	await updateGymInfoSql(gymData, currentTime, gymList);
 
 	console.log(`${STAGE.DB} ${STAGE.OK} Gym metadata updated: ${updates} rows`);
 };

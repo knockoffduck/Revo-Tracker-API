@@ -21,11 +21,6 @@ mock.module("axios", () => {
     };
 });
 
-// Mock MySQL client so dual writes are skipped in these tests.
-mock.module("../src/db/database", () => ({
-    isSqlMirrorEnabled: () => false, noteSqlMirrorError: () => {}, sqlDb: null,
-}));
-
 const mockGyms = [
     { id: "perth-city", name: "Perth City", address: "123 Hay St, Perth", postcode: 6000, state: "WA", area_size: 1500, active: true, timezone: "Australia/Perth" },
     { id: "scarborough", name: "Scarborough", address: "555 Coast Rd, Scarborough", postcode: 6019, state: "WA", area_size: 2000, active: true, timezone: "Australia/Perth" },
@@ -49,7 +44,6 @@ mock.module("../src/utils/database", () => ({
     ensureAdminAuth: mock(async () => {}),
     invalidateAdminAuth: mock(() => {}),
     toPbDate: mock((d: Date) => d.toISOString()),
-    toSqlDate: mock((d: Date) => d.toISOString().slice(0, 19).replace("T", " ")),
 }));
 
 describe("Parser tests", () => {

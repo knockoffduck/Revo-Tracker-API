@@ -2,21 +2,7 @@ import { describe, expect, test, mock } from "bun:test";
 import { ClientResponseError } from "pocketbase";
 import { GymInfo } from "../src/utils/types";
 
-const mockInsert = mock(() => mockDb);
-const mockValues = mock(() => mockDb);
-const mockOnDuplicateKeyUpdate = mock(() => mockDb);
-
-const mockDb = {
-    insert: mockInsert,
-    values: mockValues,
-    onDuplicateKeyUpdate: mockOnDuplicateKeyUpdate,
-};
-
-// Mock the MySQL client
-mock.module("../src/db/database", () => ({
-    isSqlMirrorEnabled: () => true, noteSqlMirrorError: () => {}, sqlDb: mockDb,
-}));
-
+const mockUpdate = mock(async () => ({}));
 const mockEnsureAdminAuth = mock(async () => {});
 const mockInvalidateAdminAuth = mock(() => {});
 
@@ -51,14 +37,13 @@ mock.module("../src/utils/database", () => ({
             ]),
             getList: mock(async () => ({ items: [] })),
             create: mockCreate,
-            update: mock(async () => ({})),
+            update: mockUpdate,
         })),
         authStore: { isValid: true },
     },
     ensureAdminAuth: mockEnsureAdminAuth,
     invalidateAdminAuth: mockInvalidateAdminAuth,
     toPbDate: mock((d: Date) => d.toISOString()),
-    toSqlDate: mock((d: Date) => d.toISOString().slice(0, 19).replace("T", " ")),
 }));
 
 const sampleGymData: GymInfo[] = [
@@ -75,21 +60,21 @@ const sampleGymData: GymInfo[] = [
 ];
 
 describe("Parser Database Operations", () => {
-    test("updateGymInfo should call sqlDb.insert and onDuplicateKeyUpdate", async () => {
+    test("updateGymInfo updates gym metadata in PocketBase", async () => {
         const { updateGymInfo } = await import("../src/utils/parser");
         await updateGymInfo(sampleGymData);
 
-        expect(mockInsert).toHaveBeenCalled();
-        expect(mockValues).toHaveBeenCalled();
-        expect(mockOnDuplicateKeyUpdate).toHaveBeenCalled();
+        expect(mockUpdate).toHaveBeenCalledWith("test-gym", expect.objectContaining({ name: "Test Gym" }));
     });
 
-    test("insertGymStats should call sqlDb.insert for scraped gyms and missing gyms", async () => {
+    test("insertGymStats writes one PocketBase snapshot for scraped gyms and missing gyms", async () => {
         const { insertGymStats } = await import("../src/utils/parser");
+        createdRows.length = 0;
         await insertGymStats(sampleGymData);
 
-        expect(mockInsert).toHaveBeenCalled();
-        expect(mockInsert).toHaveBeenCalledTimes(2);
+        expect(createdRows).toHaveLength(2);
+        expect(createdRows[0]).toMatchObject({ gym_id: "test-gym", count: 100 });
+        expect(createdRows[1]).toMatchObject({ gym_id: "other-gym", count: 0, created: createdRows[0].created });
     });
 });
 

@@ -45,7 +45,6 @@ mock.module("axios", () => ({
     },
 }));
 
-mock.module("../src/db/database", () => ({ isSqlMirrorEnabled: () => false, noteSqlMirrorError: () => {}, sqlDb: null }));
 
 // PocketBase stand-in: knows which gyms exist, records what the scrape writes.
 let gymRecords: Record<string, unknown>[] = [];
@@ -98,7 +97,6 @@ mock.module("../src/utils/database", () => {
         ensureAdminAuth: mock(async () => {}),
         invalidateAdminAuth: mock(() => {}),
         toPbDate: mock((date: Date) => date.toISOString()),
-        toSqlDate: mock((date: Date) => date.toISOString().slice(0, 19).replace("T", " ")),
     };
 });
 
