@@ -1,3 +1,4 @@
+import { snapshot } from "./agents/snapshot";
 import { readCache } from "./utils/readCache";
 import { observe } from "./utils/metrics";
 import { refreshReplay, replay } from "./agents/replay";
@@ -267,6 +268,15 @@ app.get("/", (c) => {
 });
 
 app.get("/gyms/counter-status", c => c.json(upstream));
+app.get("/gyms/snapshot", async c => {
+  try {
+    const result = await snapshot();
+    c.header("Cache-Control", "public, max-age=0, must-revalidate");
+    return c.json(result);
+  } catch {
+    return c.json({ message: "Snapshot unavailable" }, 503);
+  }
+});
 app.get("/gyms/replay", c => {
   const result = replay();
   observe(result ? "replay.hit" : "replay.miss");
@@ -284,6 +294,7 @@ app.get("/gyms/update", async (c) => {
   data = await enrichGymData(data);
 
   await updateGymInfo(data);
+  void snapshot(true).catch(() => observe("snapshot.refresh.failure"));
   return handleSuccess(c, { message: "Data updated successfully" });
 });
 
@@ -312,6 +323,7 @@ app.get("/gyms/stats/update", async (c) => {
         throw new Error("Scrape returned 0 gyms — no snapshot written");
       }
       await insertGymStats(rawGymData);
+      void snapshot(true).catch(() => observe("snapshot.refresh.failure"));
       return rawGymData;
     })();
 
