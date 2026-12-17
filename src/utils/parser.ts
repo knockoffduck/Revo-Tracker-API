@@ -3,7 +3,7 @@ import { ClientResponseError } from "pocketbase";
 import { GymInfo } from "./types";
 import { file } from "bun";
 import { pb, ensureAdminAuth, invalidateAdminAuth, toPbDate } from "./database";
-import { readString, simpleIntegerHash } from "./tools";
+import { readField, readString, simpleIntegerHash } from "./tools";
 import { normalizeGymName, filterTrackableClubs, gymRecordScore, resolveTimezone } from "./gymFilter";
 import { resolveClubGymName } from "./clubOverrides";
 import { getOpenGymNames } from "./gymDirectory";
@@ -666,6 +666,25 @@ export const parseHTML = async (): Promise<GymInfo[]> => {
 	return gymData;
 };
 
+// PocketBase wraps a rejected batch operation in HTTP 400, even when the
+// underlying request was unauthenticated and the JWT has not yet expired.
+function snapshotFailure(error: unknown) {
+	if (!(error instanceof ClientResponseError)) return { status: 0 };
+	if (error.status === 400) {
+		const requests = readField(readField(error.response, "data"), "requests");
+		if (requests && typeof requests === "object") {
+			for (const [index, item] of Object.entries(requests)) {
+				const response = readField(item, "response");
+				const status = readField(response, "status");
+				if (typeof status === "number") {
+					return { status, detail: `request ${index}: HTTP ${status} — ${readString(response, "message") ?? "failed"}` };
+				}
+			}
+		}
+	}
+	return { status: error.status };
+}
+
 export const insertGymStats = async (gymData: GymInfo[]) => {
 	const dbStart = Date.now();
 	console.log(`${STAGE.DB} ═══════════════════════════════════════════════════`);
@@ -749,9 +768,10 @@ export const insertGymStats = async (gymData: GymInfo[]) => {
 			await batch.send();
 			break;
 		} catch (error) {
-			const status = error instanceof ClientResponseError ? error.status : 0;
+			const { status, detail } = snapshotFailure(error);
 			if (!refreshed && (status === 401 || status === 403)) {
 				refreshed = true;
+				console.warn(`[DB] Snapshot rejected (HTTP ${status}), refreshing PocketBase authentication once`);
 				invalidateAdminAuth();
 				await ensureAdminAuth();
 				continue;
@@ -764,7 +784,7 @@ export const insertGymStats = async (gymData: GymInfo[]) => {
 			await sendAlert({
 				key: "write.snapshot", severity: "error",
 				title: "Snapshot transaction failed",
-				details: `${currentTime} — ${inserts} gyms: ${describeError(error)}`,
+				details: `${currentTime} — ${inserts} gyms: ${detail ?? describeError(error)}`,
 				error, hint: "Check PocketBase batch limits and write permissions. Never split a snapshot.",
 			});
 			throw new Error(`Revo_Gym_Count inserts failed for snapshot ${currentTime}`, { cause: error });

@@ -106,6 +106,28 @@ describe("Parser auth recovery", () => {
         createImpl = async () => ({});
     });
 
+    test("a nested 403 refreshes auth and retries the same snapshot exactly once", async () => {
+        const { insertGymStats } = await import("../src/utils/parser");
+        const attempts: unknown[] = [];
+        createdRows.length = 0;
+        mockInvalidateAdminAuth.mockClear();
+        createImpl = async row => {
+            attempts.push(row.id);
+            if (attempts.length === 1) throw new ClientResponseError({
+                status: 400,
+                response: { message: "Batch transaction failed.", data: { requests: {
+                    "0": { code: "batch_request_failed", response: { status: 403, message: "Only superusers can perform this action." } },
+                } } },
+            });
+        };
+        try {
+            await insertGymStats(sampleGymData);
+            expect(mockInvalidateAdminAuth).toHaveBeenCalledTimes(1);
+            expect(attempts).toEqual([createdRows[0].id, createdRows[0].id, createdRows[1].id]);
+            expect(createdRows).toHaveLength(2);
+        } finally { createImpl = async () => ({}); }
+    });
+
     test("a failed second row leaves the previous snapshot intact", async () => {
         const { insertGymStats } = await import("../src/utils/parser");
         createdRows.length = 0;
