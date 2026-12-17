@@ -12,9 +12,7 @@
  */
 
 import { rollingTrends } from "./rolling";
-import { pb, ensureAdminAuth, toSqlDate } from "../utils/database";
-import { isSqlMirrorEnabled, noteSqlMirrorError, sqlDb } from "../db/database";
-import { gymTrendCache } from "../db/schema";
+import { pb, ensureAdminAuth } from "../utils/database";
 import { resolveAlert, sendAlert } from "../utils/alerts";
 
 /** Outcome of a trend run, as returned by runTrendAgent / generateTrendsForGyms. */
@@ -244,11 +242,7 @@ export const upsertTrendCache = async (
 	trendData: TimeSlotAverage[],
 	week?: Map<number, string>,
 ): Promise<void> => {
-	const now = new Date();
-	const updatedAt = now.toISOString();
-	// MySQL `DATETIME` rejects the ISO form ("2026-11-05T18:38:43.856Z" → errno 1292, "Incorrect
-	// datetime value"), so the dual write below needs the SQL form; PocketBase keeps the ISO one.
-	const updatedAtSql = toSqlDate(now);
+	const updatedAt = new Date().toISOString();
 
 	await ensureAdminAuth();
 	const existingId = week ? week.get(dayOfWeek) :
@@ -267,30 +261,6 @@ export const upsertTrendCache = async (
 		await pb.collection("gym_trend_cache").update(existingId, payload);
 	} else {
 		await pb.collection("gym_trend_cache").create(payload);
-	}
-
-	if (sqlDb && isSqlMirrorEnabled()) {
-		try {
-			await sqlDb
-				.insert(gymTrendCache)
-				.values({
-					gymId,
-					dayOfWeek,
-					trendData,
-					updatedAt: updatedAtSql,
-				})
-				.onDuplicateKeyUpdate({
-					set: {
-						trendData,
-						updatedAt: updatedAtSql,
-					},
-				});
-		} catch (err) {
-			console.error(`[TrendAgent] MySQL trend cache write failed for ${gymId}/${dayOfWeek}:`, err);
-			// Unreachable or rejected credentials would otherwise cost a TCP timeout per
-			// write, 7 per gym, for the whole run.
-			noteSqlMirrorError(err);
-		}
 	}
 };
 

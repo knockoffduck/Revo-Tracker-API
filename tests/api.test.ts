@@ -1,9 +1,5 @@
 import { describe, expect, test, mock, beforeEach } from "bun:test";
 
-// Mock MySQL client so dual writes are skipped in these tests.
-mock.module("../src/db/database", () => ({
-    isSqlMirrorEnabled: () => false, noteSqlMirrorError: () => {}, sqlDb: null,
-}));
 
 // Mock PocketBase client
 mock.module("../src/utils/database", () => {

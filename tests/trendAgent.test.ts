@@ -1,4 +1,4 @@
-import { describe, expect, test, mock, beforeEach, beforeAll, Mock } from "bun:test";
+import { describe, expect, test, mock, beforeEach } from "bun:test";
 import type { TimeSlotAverage } from "../src/agents/trendAgent";
 
 const trendAgent = async () => await import("../src/agents/trendAgent");
@@ -6,63 +6,10 @@ const trendAgent = async () => await import("../src/agents/trendAgent");
 // Track mock data for different scenarios
 let mockQueryResult: unknown[] = [];
 
-// Define mock database interface
-interface MockDb {
-    select: Mock<() => MockDb>;
-    from: Mock<() => MockDb>;
-    where: Mock<() => MockDb>;
-    orderBy: Mock<() => MockDb>;
-    limit: Mock<() => MockDb>;
-    insert: Mock<() => MockDb>;
-    values: Mock<() => MockDb>;
-    onDuplicateKeyUpdate: Mock<() => MockDb>;
-    innerJoin: Mock<() => MockDb>;
-    then: (resolve: (value: unknown[]) => unknown) => unknown;
-    _setQueryResult: (result: unknown[]) => void;
-}
+const createTrend = mock(async (_payload: unknown) => ({}));
+const updateTrend = mock(async (_id: string, _payload: unknown) => ({}));
 
-// Mock the MySQL client
-mock.module("../src/db/database", () => {
-    let internalQueryResult: unknown[] = [];
-
-    const mockDb: MockDb = {
-        select: mock(() => mockDb),
-        from: mock(() => mockDb),
-        where: mock(() => mockDb),
-        orderBy: mock(() => mockDb),
-        limit: mock(() => mockDb),
-        insert: mock(() => mockDb),
-        values: mock(() => mockDb),
-        onDuplicateKeyUpdate: mock(() => mockDb),
-        innerJoin: mock(() => mockDb),
-        then: (resolve: (value: unknown[]) => unknown) => resolve(internalQueryResult),
-        _setQueryResult: (result: unknown[]) => {
-            internalQueryResult = result;
-        },
-    };
-    return { isSqlMirrorEnabled: () => true, noteSqlMirrorError: () => {}, sqlDb: mockDb };
-});
-
-// Mock the PocketBase client
 mock.module("../src/utils/database", () => {
-    let internalQueryResult: unknown[] = [];
-
-    const mockDb: MockDb = {
-        select: mock(() => mockDb),
-        from: mock(() => mockDb),
-        where: mock(() => mockDb),
-        orderBy: mock(() => mockDb),
-        limit: mock(() => mockDb),
-        insert: mock(() => mockDb),
-        values: mock(() => mockDb),
-        onDuplicateKeyUpdate: mock(() => mockDb),
-        innerJoin: mock(() => mockDb),
-        then: (resolve: (value: unknown[]) => unknown) => resolve(internalQueryResult),
-        _setQueryResult: (result: unknown[]) => {
-            internalQueryResult = result;
-        },
-    };
-
     const collectionMock = (name: string) => ({
         getFullList: mock(async () => {
             if (name === "gym_trend_cache") {
@@ -82,8 +29,8 @@ mock.module("../src/utils/database", () => {
             return [];
         }),
         getList: mock(async () => ({ items: mockQueryResult })),
-        create: mock(async () => ({})),
-        update: mock(async () => ({})),
+        create: createTrend,
+        update: updateTrend,
     });
 
     return {
@@ -95,33 +42,19 @@ mock.module("../src/utils/database", () => {
         ensureAdminAuth: mock(async () => {}),
         invalidateAdminAuth: mock(() => {}),
         toPbDate: mock((d: Date) => d.toISOString()),
-        toSqlDate: (d: Date) => d.toISOString().slice(0,19).replace("T"," "),
-        db: mockDb,
     };
 });
 
 describe("TrendAgent Unit Tests", () => {
-    let mockDb: MockDb;
-
-    beforeEach(async () => {
-        const { sqlDb } = await import("../src/db/database") as unknown as { sqlDb: MockDb };
-        mockDb = sqlDb;
-        sqlDb.select.mockClear();
-        sqlDb.from.mockClear();
-        sqlDb.where.mockClear();
-        sqlDb.orderBy.mockClear();
-        sqlDb.limit.mockClear();
-        sqlDb.insert.mockClear();
-        sqlDb.values.mockClear();
-        sqlDb.onDuplicateKeyUpdate.mockClear();
+    beforeEach(() => {
+        createTrend.mockClear();
+        updateTrend.mockClear();
         mockQueryResult = [];
-        sqlDb._setQueryResult([]);
     });
 
     // Helper to set mock data
     const setMockData = (data: unknown[]) => {
         mockQueryResult = data;
-        mockDb._setQueryResult(data);
     };
     describe("(await trendAgent()).generateTimeSlots", () => {
         test("should generate 96 time slots", async () => {
@@ -254,30 +187,15 @@ describe("TrendAgent Unit Tests", () => {
 
     describe("(await trendAgent()).runTrendAgent", () => {
         test("should process gyms and call (await trendAgent()).upsertTrendCache", async () => {
-            // Need to mock the database to return some gyms
-            const { db } = await import("../src/utils/database") as unknown as { db: MockDb };
-            
-            // Mock revoGyms.id, revoGyms.name, revoGyms.timezone
-            // The actual code uses db.select(...).from(revoGyms)
-            // Our mock currently returns [] in (await trendAgent()).test.ts:21
-            
-            // Let's refine the mock for this test
             setMockData([
                 { id: "gym-1", name: "Gym 1", timezone: "Australia/Perth", created: new Date(Date.now() - 60000).toISOString(), count: 10 }
             ]);
 
-            // We also need to mock (await trendAgent()).fetchGymData if we want to avoid actual lookback logic
-            // But since we are testing (await trendAgent()).runTrendAgent, we can just let it call (await trendAgent()).fetchGymData 
-            // and ensure (await trendAgent()).fetchGymData returns items.
-            // (await trendAgent()).fetchGymData uses db.select().from(revoGymCount).where(...)
-            
             const result = await (await trendAgent()).runTrendAgent(7);
             
             expect(result.success).toBe(true);
             expect(result.gymsProcessed).toBe(1);
-            // It should have called insert 7 times (one for each day)
-            // But our mock database's insert is just a mock, so we can check if it was called.
-            expect(mockDb.insert).toHaveBeenCalled();
+            expect(createTrend).toHaveBeenCalledTimes(7);
         });
     });
 
@@ -317,7 +235,6 @@ describe("TrendAgent Unit Tests", () => {
 
     describe("(await trendAgent()).upsertTrendCache", () => {
         test("should insert trend data into cache", async () => {
-            const { db } = await import("../src/utils/database") as unknown as { db: MockDb };
             setMockData([]);
 
             const trendData: TimeSlotAverage[] = [
@@ -327,26 +244,22 @@ describe("TrendAgent Unit Tests", () => {
 
             await (await trendAgent()).upsertTrendCache("gym-123", 1, trendData);
 
-            expect(mockDb.insert).toHaveBeenCalled();
-            expect(mockDb.values).toHaveBeenCalled();
-            expect(mockDb.onDuplicateKeyUpdate).toHaveBeenCalled();
+            expect(createTrend).toHaveBeenCalledTimes(1);
+            expect(updateTrend).not.toHaveBeenCalled();
+            expect(createTrend).toHaveBeenCalledWith({
+                gym_id: "gym-123", day_of_week: 1, trend_data: trendData,
+                updated_at: expect.any(String),
+            });
         });
 
-        test("should include all required fields in insert", async () => {
-            const { db } = await import("../src/utils/database") as unknown as { db: MockDb };
-
-            const trendData: TimeSlotAverage[] = [
-                { time: "08:00", average: 50, sampleCount: 10 },
-            ];
-
-            await (await trendAgent()).upsertTrendCache("gym-456", 2, trendData);
-
-            const valuesMock = mockDb.values as unknown as Mock<(...args: unknown[]) => MockDb>;
-            const valuesCall = valuesMock.mock.calls[0][0] as Record<string, unknown>;
-            expect(valuesCall).toHaveProperty("gymId", "gym-456");
-            expect(valuesCall).toHaveProperty("dayOfWeek", 2);
-            expect(valuesCall).toHaveProperty("trendData");
-            expect(valuesCall).toHaveProperty("updatedAt");
+        test("updates an existing PocketBase cache row without creating a duplicate", async () => {
+            setMockData([{ id: "cached" }]);
+            await (await trendAgent()).upsertTrendCache("gym-456", 2, []);
+            expect(createTrend).not.toHaveBeenCalled();
+            expect(updateTrend).toHaveBeenCalledWith("cached", {
+                gym_id: "gym-456", day_of_week: 2, trend_data: [],
+                updated_at: expect.any(String),
+            });
         });
     });
 

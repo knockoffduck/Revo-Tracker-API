@@ -7,11 +7,6 @@ mock.module("../src/utils/database", () => ({
 	ensureAdminAuth: async () => {},
 	toSqlDate: () => "",
 }));
-mock.module("../src/db/database", () => ({
-	sqlDb: null,
-	isSqlMirrorEnabled: () => false,
-	noteSqlMirrorError: () => {},
-}));
 const { aggregate, combine } = await import("../src/agents/replay");
 const { calculateTrends } = await import("../src/agents/trendAgent");
 
