@@ -146,70 +146,180 @@ const checkAndRefreshCookies = async () => {
 // ---- Fetch helpers ----
 
 const SCRAPE_URL = "https://revocentral.revofitness.com.au/portal/club-counter.php";
-const NP_API = "https://revofitness.netpulse.com";
+const REVO_API = "https://api.revofitness.com.au/api";
+const REVO_APP_ID = "178113";
+const REVO_APP_UA = "RevoFitness/5.1";
+const PORTAL_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko)";
 
-/** Non-cookie auth path: either an access token, or the reason it could not be obtained. */
-type TokenResult = { token: string } | { error: string };
+type RevoSession = {
+	memberId: string;
+	accessToken: string;
+	refreshToken: string;
+};
+type AuthFailure = { error: string; retryAt?: number; status?: number };
+type SessionResult = { session: RevoSession } | AuthFailure;
+type TicketResult = { ticket: string } | AuthFailure;
 
-const loginAndFetchToken = async (): Promise<TokenResult> => {
+let authRetryAt = 0;
+let authSession: RevoSession | null = null;
+
+function authFailure(stage: string, response: Response): AuthFailure {
+	const error = `${stage} rejected with HTTP ${response.status}`;
+	if (![401, 403, 404, 429].includes(response.status) && !response.headers.has("retry-after")) {
+		return { error, status: response.status };
+	}
+	const now = Date.now();
+	const retry = response.headers.get("retry-after")?.trim() ?? "";
+	const deadline = /^\d+$/.test(retry) ? now + Number(retry) * 1000 : Date.parse(retry);
+	const minimum = now + 60 * 60 * 1000;
+	const retryAt = Number.isFinite(new Date(deadline).getTime()) ? Math.max(minimum, deadline) : minimum;
+	return { error, retryAt, status: response.status };
+}
+
+/** The new Revo app API reads email/password from JSON and rejects with a status body, not an HTTP error. */
+const apiHeaders = (token?: string) => ({
+	"Content-Type": "application/json",
+	Accept: "application/json",
+	"User-Agent": REVO_APP_UA,
+	"x-app-id": REVO_APP_ID,
+	...(token ? { Authorization: `Bearer ${token}` } : {}),
+});
+
+const readMemberId = (data: unknown) => {
+	if (!data || typeof data !== "object") return null;
+	const record = data as Record<string, unknown>;
+	const value = record.memberId ?? record.memberid;
+	if (typeof value === "string" && value.trim()) return value.trim();
+	if (typeof value === "number" && Number.isFinite(value)) return String(value);
+	return null;
+};
+
+const loginRevo = async (): Promise<SessionResult> => {
 	const email = process.env.SCRAPE_EMAIL;
 	const password = process.env.SCRAPE_PASSWORD;
 	if (!email || !password) return { error: "SCRAPE_EMAIL/SCRAPE_PASSWORD not configured" };
 
 	try {
-		const loginRes = await fetch(`${NP_API}/np/exerciser/login`, {
+		const loginRes = await fetch(`${REVO_API}/v1/auth`, {
 			method: "POST",
-			headers: {
-				"Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
-				"User-Agent": "RevoFitness/4.3 (com.netpulse.revofitness; build:404; iOS 26.2.0) Alamofire/5.9.1",
-				"X-NP-API-Version": "1.5",
-				Accept: "application/json,text/plain",
-			},
-			body: `password=${encodeURIComponent(password)}&username=${encodeURIComponent(email)}`,
+			headers: apiHeaders(),
+			body: JSON.stringify({ email, password }),
 			signal: AbortSignal.timeout(15000),
 		});
-		if (!loginRes.ok) return { error: `login rejected with HTTP ${loginRes.status}` };
-
-		const jsessionId = loginRes.headers.get("set-cookie");
-		if (!jsessionId) return { error: "login response carried no Set-Cookie header" };
-		const cookieMatch = jsessionId.match(/JSESSIONID=([^;]+)/);
-		if (!cookieMatch) return { error: "login response had no JSESSIONID cookie" };
+		if (!loginRes.ok) return authFailure("login", loginRes);
 
 		const loginData = await loginRes.json();
-		const uuid = readString(loginData, "uuid");
-		if (!uuid) return { error: "login response contained no uuid" };
-
-		const tokenRes = await fetch(`${NP_API}/np/micro-web-app/v1.0/exercisers/${uuid}/tokens/BMA`, {
-			headers: {
-				Cookie: `JSESSIONID=${cookieMatch[1]}`,
-				"User-Agent": "RevoFitness/4.3 (com.netpulse.revofitness; build:404; iOS 26.2.0) Alamofire/5.9.1",
-				"X-NP-API-Version": "1.5",
-				Accept: "application/json,text/plain",
-			},
-			signal: AbortSignal.timeout(15000),
-		});
-		if (!tokenRes.ok) return { error: `BMA token request rejected with HTTP ${tokenRes.status}` };
-
-		const tokenData = await tokenRes.json();
-		const accessToken = readString(tokenData, "accessToken");
-		if (!accessToken) return { error: "token response contained no accessToken" };
-
-		return { token: accessToken };
+		const status = readString(loginData, "status");
+		const accessToken = readString(loginData, "accessToken");
+		const refreshToken = readString(loginData, "refreshToken");
+		const memberId = readMemberId(loginData);
+		if (status !== "Success" || !accessToken || !refreshToken || !memberId) {
+			const message = readString(loginData, "message");
+			// Credential rejections arrive as HTTP 200 with status BLOCKED; stop
+			// repeated login attempts for an hour instead of retrying every scrape.
+			return {
+				error: `login rejected${status ? ` (${status})` : ""}${message ? ` — ${message}` : ""}`,
+				retryAt: Date.now() + 60 * 60 * 1000,
+			};
+		}
+		return { session: { memberId, accessToken, refreshToken } };
 	} catch (e) {
 		return { error: describeError(e) };
 	}
 };
 
-const fetchClubCounterWithToken = async (token: string): Promise<{ $: cheerio.CheerioAPI; duration_ms: number } | { error: string; duration_ms: number }> => {
-	const url = `${SCRAPE_URL}?token=${token}`;
+const refreshRevoSession = async (session: RevoSession): Promise<SessionResult> => {
+	try {
+		const tokenRes = await fetch(`${REVO_API}/v1/authRefresh`, {
+			method: "POST",
+			headers: apiHeaders(),
+			body: JSON.stringify({
+				memberid: session.memberId,
+				refreshtoken: session.refreshToken,
+			}),
+			signal: AbortSignal.timeout(15000),
+		});
+		if (!tokenRes.ok) {
+			return { error: `token refresh rejected with HTTP ${tokenRes.status}`, status: tokenRes.status };
+		}
+		const tokenData = await tokenRes.json();
+		const accessToken = readString(tokenData, "accessToken") ?? readString(tokenData, "accesstoken");
+		const refreshToken = readString(tokenData, "refreshToken") ?? readString(tokenData, "refreshtoken");
+		if (!accessToken) return { error: "token refresh returned no access token" };
+		return {
+			session: {
+				memberId: session.memberId,
+				accessToken,
+				refreshToken: refreshToken ?? session.refreshToken,
+			},
+		};
+	} catch (e) {
+		return { error: describeError(e) };
+	}
+};
+
+/** Ask the Revo API for a short-lived portal ticket (the app loads the WebView with ?display=app&ticket=…). */
+const requestPortalTicket = async (session: RevoSession): Promise<TicketResult> => {
+	try {
+		const res = await fetch(`${REVO_API}/v1/webHandoff`, {
+			method: "POST",
+			headers: apiHeaders(session.accessToken),
+			body: JSON.stringify({ url: SCRAPE_URL, memberid: session.memberId }),
+			signal: AbortSignal.timeout(15000),
+		});
+		if (!res.ok) return authFailure("portal handoff", res);
+		const data = await res.json();
+		const ticket = readString(data, "ticket");
+		const status = readString(data, "status");
+		if (!ticket || (status && status !== "Success")) {
+			return { error: `portal handoff returned no ticket${status ? ` (${status})` : ""}` };
+		}
+		return { ticket };
+	} catch (e) {
+		return { error: describeError(e) };
+	}
+};
+
+const loginAndFetchTicket = async (): Promise<TicketResult> => {
+	let session = authSession;
+	if (!session) {
+		const login = await loginRevo();
+		if ("error" in login) return login;
+		session = login.session;
+		authSession = session;
+	}
+
+	let result = await requestPortalTicket(session);
+	if ("ticket" in result) return result;
+
+	// An expired access token is the common case: refresh it, then retry once.
+	if (result.status === 401 || result.status === 403) {
+		const refreshed = await refreshRevoSession(session);
+		if ("session" in refreshed) {
+			authSession = refreshed.session;
+			result = await requestPortalTicket(authSession);
+			if ("ticket" in result) return result;
+		}
+		// Refresh tokens can expire too: fall back to a fresh login once.
+		authSession = null;
+		const fresh = await loginRevo();
+		if ("error" in fresh) return fresh;
+		authSession = fresh.session;
+		result = await requestPortalTicket(authSession);
+		if ("ticket" in result) return result;
+	}
+	return result;
+};
+
+const fetchClubCounterWithTicket = async (ticket: string): Promise<{ $: cheerio.CheerioAPI; duration_ms: number } | { error: string; duration_ms: number }> => {
+	const url = `${SCRAPE_URL}?display=app&ticket=${encodeURIComponent(ticket)}`;
 	const startTime = Date.now();
 
 	try {
 		const response = await axiosGetWithProxyFallback<string>("Parser", url, {
 			headers: {
 				accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-				"user-agent":
-					"Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko)",
+				"user-agent": PORTAL_UA,
 			},
 			timeout: 15000,
 		});
@@ -261,29 +371,50 @@ const fetchPHPData = async (): Promise<{
 	const useToken = process.env.SCRAPE_TOKEN;
 	const authNotes: string[] = [];
 
+	if (useLogin && Date.now() < authRetryAt) {
+		console.warn(`${STAGE.FETCH} Authentication paused until ${new Date(authRetryAt).toISOString()}`);
+		return null;
+	}
+
 	if (useLogin || useToken) {
-		let token: string | null = null;
+		let ticket: string | null = null;
 
 		if (useLogin) {
 			console.log(`${STAGE.FETCH} Logging in with SCRAPE_EMAIL...`);
-			const login = await loginAndFetchToken();
-			if ("token" in login) {
-				token = login.token;
-				authNotes.push("login ok");
-				console.log(`${STAGE.FETCH} ${STAGE.OK} Token obtained from login`);
+			const handoff = await loginAndFetchTicket();
+			if ("ticket" in handoff) {
+				ticket = handoff.ticket;
+				authNotes.push("login and portal handoff ok");
+				console.log(`${STAGE.FETCH} ${STAGE.OK} Portal ticket obtained`);
 			} else {
-				authNotes.push(`login failed — ${login.error}`);
-				console.log(`${STAGE.FETCH} ${STAGE.WARN} Login failed — ${login.error}`);
+				if (handoff.retryAt !== undefined) {
+					authRetryAt = handoff.retryAt;
+					authSession = null;
+					currentSession = null;
+					lastTokenPathResult = `${handoff.error}. Next attempt after ${new Date(authRetryAt).toISOString()}`;
+					console.warn(`${STAGE.FETCH} ${lastTokenPathResult}`);
+					await sendAlert({
+						key: "scrape.fetch",
+						severity: "error",
+						title: "Revo authentication rejected",
+						details: lastTokenPathResult,
+						hint: "Verify account access in the official Revo app.",
+					});
+					return null;
+				}
+				authNotes.push(`login/handoff failed — ${handoff.error}`);
+				console.log(`${STAGE.FETCH} ${STAGE.WARN} Login/handoff failed — ${handoff.error}`);
 			}
 		}
 
-		if (!token && useToken) {
-			token = useToken;
-			authNotes.push("used SCRAPE_TOKEN");
+		if (!ticket && useToken) {
+			// Local tests and manual checks can supply a pre-issued portal ticket.
+			ticket = useToken;
+			authNotes.push("used SCRAPE_TOKEN as portal ticket");
 		}
 
-		if (token) {
-			const result = await fetchClubCounterWithToken(token);
+		if (ticket) {
+			const result = await fetchClubCounterWithTicket(ticket);
 			if ("error" in result) {
 				authNotes.push(`club-counter request failed — ${result.error}`);
 			} else {
@@ -304,11 +435,11 @@ const fetchPHPData = async (): Promise<{
 					await resolveAlert("scrape.fetch");
 					return { $: result.$, clubCounts, session: currentSession };
 				}
-				authNotes.push("club-counter returned 0 gyms — token rejected or portal markup changed");
+				authNotes.push("club-counter returned 0 gyms — ticket rejected or portal markup changed");
 			}
 		}
 		lastTokenPathResult = authNotes.join("; ");
-		console.log(`${STAGE.FETCH} ${STAGE.WARN} Token auth failed (${lastTokenPathResult}) — falling back to cookies`);
+		console.log(`${STAGE.FETCH} ${STAGE.WARN} Portal auth failed (${lastTokenPathResult}) — falling back to cookies`);
 	} else {
 		lastTokenPathResult = "not attempted (SCRAPE_EMAIL/SCRAPE_PASSWORD/SCRAPE_TOKEN unset)";
 	}
@@ -527,7 +658,7 @@ export const parseHTML = async (): Promise<GymInfo[]> => {
 
 	const result = await fetchPHPData();
 	if (result == null) {
-		console.error(`${STAGE.PARSE} ${STAGE.FAIL} Scrape failed — all cookies exhausted\n`);
+		console.error(`${STAGE.PARSE} ${STAGE.FAIL} Scrape failed — no counts available\n`);
 		return [];
 	}
 

@@ -168,20 +168,19 @@ describe("API Endpoint Tests", () => {
         // Short deadline so the hung scrape aborts quickly.
         process.env.SCRAPE_DEADLINE_MS = "2000";
 
-        // Hermetic login: fake the Netpulse endpoints so no real network is used.
+        // Hermetic login: fake the Revo app API so no real network is used.
         const realFetch = globalThis.fetch;
         const mockFetch = mock(async (url: string) => {
-            if (url.includes("/np/exerciser/login")) {
-                return new Response(JSON.stringify({ uuid: "test-uuid" }), {
-                    status: 200,
-                    headers: { "set-cookie": "JSESSIONID=abc123" },
+            if (url.endsWith("/api/v1/auth")) {
+                return Response.json({
+                    status: "Success",
+                    memberId: 776473,
+                    accessToken: "test-token",
+                    refreshToken: "test-refresh",
                 });
             }
-            if (url.includes("/tokens/BMA")) {
-                return new Response(JSON.stringify({ accessToken: "test-token" }), {
-                    status: 200,
-                    headers: { "content-type": "application/json" },
-                });
+            if (url.endsWith("/api/v1/webHandoff")) {
+                return Response.json({ status: "Success", ticket: "test-ticket" });
             }
             return new Response("", { status: 404 });
         });
@@ -212,6 +211,57 @@ describe("API Endpoint Tests", () => {
         } finally {
             globalThis.fetch = realFetch;
             delete process.env.SCRAPE_DEADLINE_MS;
+        }
+    });
+
+    test("GET /gyms/stats/update logs in, exchanges a web handoff ticket and scrapes counts", async () => {
+        process.env.SCRAPE_EMAIL = "scraper@example.invalid";
+        process.env.SCRAPE_PASSWORD = "test-password";
+        const realFetch = globalThis.fetch;
+        const calls: { url: string; init?: RequestInit }[] = [];
+        globalThis.fetch = mock(async (url: string, init?: RequestInit) => {
+            calls.push({ url, init });
+            if (url.endsWith("/api/v1/auth")) {
+                return Response.json({
+                    status: "Success",
+                    memberId: 776473,
+                    accessToken: "access-token-123",
+                    refreshToken: "refresh-token-456",
+                });
+            }
+            if (url.endsWith("/api/v1/webHandoff")) {
+                return Response.json({ status: "Success", ticket: "ticket-789" });
+            }
+            return new Response("", { status: 404 });
+        }) as unknown as typeof fetch;
+        const axios = (await import("axios")).default;
+        const before = (axios.get as unknown as { mock: { calls: unknown[][] } }).mock.calls.length;
+        try {
+            const res = await app.fetch(new Request("http://localhost/gyms/stats/update"));
+            expect(res.status).toBe(200);
+            const json = await res.json();
+            expect(json.message).toBe("Success");
+            const apiCalls = calls.filter((call) => call.url.includes("api.revofitness.com.au"));
+            expect(apiCalls).toHaveLength(2);
+            expect(apiCalls[0].url).toBe("https://api.revofitness.com.au/api/v1/auth");
+            const loginHeaders = apiCalls[0].init?.headers as Record<string, string>;
+            expect(loginHeaders["x-app-id"]).toBe("178113");
+            expect(JSON.parse(String(apiCalls[0].init?.body))).toEqual({
+                email: "scraper@example.invalid",
+                password: "test-password",
+            });
+            expect(apiCalls[1].url).toBe("https://api.revofitness.com.au/api/v1/webHandoff");
+            expect((apiCalls[1].init?.headers as Record<string, string>).Authorization).toBe("Bearer access-token-123");
+            expect(JSON.parse(String(apiCalls[1].init?.body))).toEqual({
+                url: "https://revocentral.revofitness.com.au/portal/club-counter.php",
+                memberid: "776473",
+            });
+            const portalCalls = (axios.get as unknown as { mock: { calls: unknown[][] } }).mock.calls.slice(before);
+            expect(portalCalls.some((call) => String(call[0]).includes("display=app&ticket=ticket-789"))).toBe(true);
+        } finally {
+            globalThis.fetch = realFetch;
+            delete process.env.SCRAPE_EMAIL;
+            delete process.env.SCRAPE_PASSWORD;
         }
     });
 
