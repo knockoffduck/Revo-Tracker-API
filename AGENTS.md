@@ -124,8 +124,8 @@ All responses follow `{ success: true, data: ... }` or `{ success: false, error:
 
 ### Scraping (parseHTML → insertGymStats)
 
-1. `fetchPHPData()` — reads all cookies from `Scraper/cookies.json`, tries them one at a time in order until one returns > 0 gyms, or all are exhausted
-2. Each cookie attempt calls `fetchPHPDataWithCookie()` (up to 2 retries on network errors)
+1. `fetchPHPData()` — signs in to the Revo app API (`POST https://api.revofitness.com.au/api/v1/auth` with `x-app-id: 178113`), exchanges the access token for a short-lived portal ticket (`POST /api/v1/webHandoff`) and fetches `club-counter.php?display=app&ticket=…` through the proxy. Expired access tokens are refreshed via `/api/v1/authRefresh`, then retried with a fresh login. If the API auth path fails, it falls back to the legacy cookie jar (`Scraper/cookies.json`).
+2. Each cookie fallback attempt calls `fetchPHPDataWithCookie()` (up to 2 retries on network errors)
 3. After a successful fetch, `extractClubCounts()` parses `var clubCounterLists = {...}` JSON block; fallback is DOM parsing via `.attr('data-member-in-club')`
 4. `parseHTML()` — joins scraped counts with gym metadata from `Revo_Gyms` using **normalized name matching** (NFKD normalization, apostrophe strip, lowercase) to handle `O'Connor` vs `OConnor`
 5. `filterTrackableClubs()` (src/utils/gymFilter.ts) — a club is a gym when it is already in `Revo_Gyms` or listed by the public gym directory (`getOpenGymNames()`)
@@ -150,7 +150,9 @@ All responses follow `{ success: true, data: ... }` or `{ success: false, error:
 - This is what picks up a gym that has opened since the directory was last fetched: the club counter reports it, its page proves it, and `insertGymStats()` registers it
 - A club whose name matches a *deactivated* record reactivates that record under its existing id rather than creating a second one (`updateGymInfo()` reads `Revo_Gyms` unfiltered for this)
 
-### Cookie Rotation
+### Cookie Rotation (legacy fallback)
+
+The old Netpulse member cookies are no longer accepted by the portal; current scrapes authenticate through the Revo app API and portal ticket instead.
 
 - `Scraper/cookies.json` holds 10 PHP-serialized member cookie strings
 - Refreshed daily (if file older than 24h) OR if file doesn't exist via `bun run Scraper/generate_cookies.ts`
@@ -275,6 +277,9 @@ Deletes snapshots older than the retention window (`ARCHIVE_RETENTION_DAYS`, def
 | `DOMAIN_NAME` | No | Proxy host e.g. `p.webshare.io` |
 | `PROXY_PORT` | No | Proxy port, default 80 |
 | `PROXY_INSECURE_TLS` | No | Set to `1` to disable TLS cert verification for proxies |
+| `SCRAPE_EMAIL` | Yes | Revo app login email used for API auth and portal handoff |
+| `SCRAPE_PASSWORD` | Yes | Revo app login password |
+| `SCRAPE_TOKEN` | No | Pre-issued portal ticket override for local tests/manual checks |
 | `PORT` | No | Server port, default `3001` |
 
 ---
@@ -328,7 +333,8 @@ docker compose up -d
 
 | Constant | Value | Location |
 |----------|-------|----------|
-| Scrape URL | `https://revocentral.revofitness.com.au/club-counter.php?id=10` | parser.ts |
+| Revo app API | `https://api.revofitness.com.au/api` (`x-app-id: 178113`) | parser.ts |
+| Scrape URL | `https://revocentral.revofitness.com.au/portal/club-counter.php?display=app&ticket=…` | parser.ts |
 | Scheduler interval | 5 minutes | index.ts |
 | Cookie refresh | 24 hours | parser.ts (checkAndRefreshCookies) |
 | Cookie count | 10 | generate_cookies.ts |
