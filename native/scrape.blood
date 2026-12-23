@@ -1,0 +1,181 @@
+namespace native
+
+@derive(std.Json)
+priv struct Site {
+    priv name: str
+    priv score: u64
+    priv active: bool
+}
+
+@derive(std.Json)
+priv struct Registry {
+    priv sites: Vec<Site>
+    priv clubs: Vec<Club>
+    priv listed: Vec<str>
+    priv missing: Vec<str>
+}
+
+@derive(std.Json)
+priv struct Lookup {
+    priv name: str
+    priv cacheable: bool
+    priv listed: bool
+}
+
+@derive(std.Json)
+priv struct Plan {
+    priv selected: Vec<u64>
+    priv reactivate: Vec<u64>
+    priv lookups: Vec<Lookup>
+    priv reported: Vec<str>
+}
+
+// Use normalized keys supplied by ICU. Preserve original record indices for writes.
+priv fn plan(registry: Registry) -> Plan {
+    let best: Map<str, u64> = Map.new()
+    for i in 0..registry.sites.len() {
+        let site = registry.sites[i]
+        if best.lookup(site.name) is .Some(previous) {
+            if registry.sites[previous].score >= site.score { continue }
+        }
+        best.insert(site.name.clone(), i)
+    }
+    let actions = Plan { selected: [], reactivate: [], lookups: [], reported: [] }
+    for club in registry.clubs {
+        let name = canonical(club.name)
+        if actions.reported.contains(name) { continue }
+        actions.reported.push(name.clone())
+        if best.contains(name) || name == "cockburn (original)" { continue }
+        let listed = registry.listed.contains(name)
+        let cacheable = !listed && club.count == 0
+        if cacheable && registry.missing.contains(name) { continue }
+        actions.lookups.push(Lookup { name: name, cacheable: cacheable, listed: listed })
+    }
+    for name in best.keys_view() {
+        let .Some(i) = best.lookup(name) else { continue }
+        if !registry.sites[i].active {
+            if !actions.reported.contains(name) || !registry.listed.contains(name) { continue }
+            actions.reactivate.push(i)
+        }
+        actions.selected.push(i)
+    }
+    actions
+}
+
+@export("rv_plan")
+pub fn scrape_plan(input: [u8], mut out: [u8]) -> u64 {
+    let raw = std.text.from_utf8_slice(input) ?? ""
+    let registry: Registry = std.json.decode(raw) catch { std.json.Bad { .. } => { return 0 } }
+    write_result(std.json.encode(plan(registry)), mut out)
+}
+
+test "a positive count bypasses a cached missing page" {
+    let registry = Registry {
+        sites: [], clubs: [Club { name: "North", count: 0 }],
+        listed: [], missing: ["north"]
+    }
+    assert plan(registry).lookups.is_empty()
+    registry.clubs[0].count = 1
+    assert plan(registry).lookups.len() == 1
+}
+
+test "choose the best existing record and reactivate a listed club" {
+    let registry = Registry {
+        sites: [Site { name: "cockburn", score: 10, active: false },
+                Site { name: "cockburn", score: 30, active: false }],
+        clubs: [Club { name: "Cockburn2", count: 8 }],
+        listed: ["cockburn"], missing: []
+    }
+    let actions = plan(registry)
+    assert actions.lookups.is_empty()
+    assert actions.reactivate[0] == 1
+    assert actions.selected[0] == 1
+}
+
+priv fn counter(html: str) -> Vec<Club> fails { std.json.Bad } {
+    let marker = html.find("clubCounterLists") ?? html.len()
+    if marker == html.len() { return [] }
+    let start = html.find_from("{", marker) ?? html.len()
+    if start == html.len() { return [] }
+    let cursor = std.json.Cursor.new(html[start..html.len()])
+    let clubs: Vec<Club> = []
+    loop {
+        let .Some(field) = cursor.next_field()? else { break }
+        let item = field.value
+        let name = item.opt_str("name")? ?? item.str_or("shortname", "")?
+        let .Some(value) = item.opt_field("in_club")? else { continue }
+        let count = value.as_i64() ?? (std.num.parse_i64(value.as_str() ?? "") ?? -1)
+        if !name.is_empty() && count >= 0 && count <= 9999999 {
+            clubs.push(Club { name: name, count: count })
+        }
+    }
+    clubs
+}
+
+@export("rv_counter")
+pub fn parse_counter(input: [u8], mut out: [u8]) -> u64 {
+    let html = std.text.from_utf8_slice(input) ?? ""
+    let clubs = counter(html) ?? []
+    write_result(std.json.encode(clubs), mut out)
+}
+
+test "portal counter accepts numeric and string counts" {
+    let clubs = counter(r#"<script>var clubCounterLists = {"a":{"name":"Perth","in_club":"42"},"b":{"shortname":"West","in_club":0}};</script>"#) ?? []
+    assert clubs.len() == 2
+    assert clubs[0].count == 42
+    assert clubs[1].name == "West"
+}
+
+@derive(std.Json)
+priv struct Insert {
+    priv method: str
+    priv url: str
+    priv body: Reading
+}
+
+@derive(std.Json)
+priv struct LogRow {
+    priv name: str
+    priv member_count: u64
+    priv member_ratio: f64
+    priv percentage: f64
+}
+
+@derive(std.Json)
+priv struct Snapshot {
+    priv requests: Vec<Insert>
+    priv logged: Vec<LogRow>
+}
+
+// The OS supplies entropy once per transaction. Retries reuse these exact IDs.
+@export("rv_snapshot")
+pub fn snapshot(input: [u8], entropy: [u8], mut out: [u8]) -> u64 {
+    let raw = std.text.from_utf8_slice(input) ?? ""
+    let batch: Batch = std.json.decode(raw) catch { std.json.Bad { .. } => { return 0 } }
+    let rows = readings(batch)
+    if rows.is_empty() || entropy.len() != rows.len() * 15 { return 0 }
+    let alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let result = Snapshot { requests: [], logged: [] }
+    let offset: u64 = 0
+    for row in rows {
+        let id = ""
+        for i in 0..15 {
+            let digit = entropy[offset + i].to_u64() % 36
+            id.push(alphabet[digit..digit + 1])
+        }
+        offset += 15
+        result.logged.push(LogRow {
+            name: row.gym_name.clone(), member_count: row.count,
+            member_ratio: row.ratio, percentage: row.percentage
+        })
+        let body = Reading {
+            id: id, gym_id: row.gym_id.clone(), gym_id_rel: row.gym_id_rel.clone(),
+            gym_name: row.gym_name.clone(), count: row.count, ratio: row.ratio,
+            percentage: row.percentage, created: row.created.clone()
+        }
+        result.requests.push(Insert {
+            method: "POST", url: "/api/collections/Revo_Gym_Count/records", body: body
+        })
+    }
+    write_result(std.json.encode(result), mut out)
+}

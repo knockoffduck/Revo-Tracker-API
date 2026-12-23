@@ -1,0 +1,8 @@
+Package {
+    name: "tracker"
+    entry: "tracker.main"
+    ffi: Ffi {
+        symbols: ["tracker_*"]
+        linux: Link { libs: ["tracker_io"], lib_dirs: ["."] }
+    }
+}

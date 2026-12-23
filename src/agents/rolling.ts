@@ -15,6 +15,7 @@ export async function rollingTrends(
 	read: (from: number, until: number) => Promise<Reading[]>,
 	calculate: (rows: Reading[]) => Trends,
 	dir = "logs/rollups",
+	batch?: (groups: Reading[][]) => Trends[],
 ) {
 	const path = `${dir}/${encodeURIComponent(key)}.json`;
 	const saved: Record<string, Day> =
@@ -60,10 +61,12 @@ export async function rollingTrends(
 			group.push(row);
 			groups.set(date, group);
 		}
+		const days = Array.from({ length: (t - first) / DAY }, (_, i) => groups.get(first + i * DAY) ?? []);
+		const results = batch ? batch(days) : days.map(calculate);
 		for (let date = first; date < t; date += DAY) {
 			const group = groups.get(date) ?? [];
 			const day: Day = { rows: group.length, slots: [] };
-			for (const [weekday, slots] of calculate(group))
+			for (const [weekday, slots] of results[(date - first) / DAY])
 				for (const [slot, value] of slots)
 					day.slots.push([weekday, slot, value.sum, value.count]);
 			if (date >= start && date + DAY <= end) keep[date] = day;

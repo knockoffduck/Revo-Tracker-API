@@ -1,6 +1,10 @@
 {
   "name": "revo-tracker-api",
   "scripts": {
+    "build:blood": "make -C native server",
+    "build:trend-worker": "cd native && blood build",
+    "bench:trends": "bun scripts/bench-trends.ts",
+    "start:blood": "make -C native server && exec ./native/server",
     "lint": "biome lint src scripts tests",
     "typecheck": "tsc --noEmit",
     "dev": "bun run --hot src/index.ts",

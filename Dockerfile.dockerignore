@@ -1,0 +1,10 @@
+**
+!native/
+!native/*.blood
+!native/*.hpp
+!native/server.cpp
+!native/Makefile
+!native/integration.py
+
+!native/app/
+!native/app/*.blood

@@ -251,7 +251,7 @@ describe("API Endpoint Tests", () => {
                 password: "test-password",
             });
             expect(apiCalls[1].url).toBe("https://api.revofitness.com.au/api/v1/webHandoff");
-            expect((apiCalls[1].init?.headers as Record<string, string>).Authorization).toBe("Bearer access-token-123");
+            expect((apiCalls[1].init?.headers as Record<string, string> | undefined)?.Authorization).toBe("Bearer access-token-123");
             expect(JSON.parse(String(apiCalls[1].init?.body))).toEqual({
                 url: "https://revocentral.revofitness.com.au/portal/club-counter.php",
                 memberid: "776473",

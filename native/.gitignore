@@ -1,0 +1,14 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/native
+
+/librevo.so
+/revo.h
+/server
+/app/libtracker_io.so

@@ -1,0 +1,41 @@
+namespace native
+
+// Original portal club 11 supplied every snapshot before the split.
+priv fn original_club(utc: str) -> bool {
+    utc < "2026-11-01 15:50:00"
+}
+
+@export("rv_original")
+pub fn original(input: [u8]) -> bool {
+    original_club(std.text.from_utf8_slice(input) ?? "")
+}
+
+@derive(std.Json)
+priv struct Location {
+    priv name: str
+    priv address: str
+    priv state: str
+    priv postcode: u64
+    priv area_size: u64
+    priv Squat_Racks: u64
+    priv timezone: str
+    priv active: bool
+}
+
+@export("rv_location")
+pub fn location(old: bool, mut out: [u8]) -> u64 {
+    let gym = Location {
+        name: if old { "Cockburn (Original)" } else { "Cockburn" },
+        address: if old { "4/660 Beeliar Drive, Cockburn WA 6164" } else { "635 Beeliar Drive, Cockburn WA 6164" },
+        state: "WA", postcode: 6164,
+        area_size: if old { 1000 } else { 2450 },
+        Squat_Racks: if old { 7 } else { 13 },
+        timezone: "Australia/Perth", active: true
+    }
+    write_result(std.json.encode(gym), mut out)
+}
+
+test "Cockburn history changes at the UTC cutoff" {
+    assert original_club("2026-11-01 15:49:59.999Z")
+    assert !original_club("2026-11-01 15:50:00.000Z")
+}

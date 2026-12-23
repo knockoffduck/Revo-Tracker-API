@@ -6,6 +6,8 @@ services:
       - "3001:3001"
     volumes:
       - rollups:/app/logs/rollups
+    environment:
+      TRUST_PROXY: "0"
     env_file:
       - .env
     healthcheck:

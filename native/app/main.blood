@@ -1,0 +1,63 @@
+namespace tracker
+
+extern service Host {
+    fn serve(config: [u8]) -> u8 = "tracker_run"
+}
+
+@derive(std.Json)
+priv struct Settings {
+    priv command: str
+    priv options: Map<str, str>
+    priv apply: bool
+    priv port: u64
+    priv schedules: Map<str, u64>
+}
+
+priv fn configure(args: Vec<str>, port: u64, scheduled: bool) -> Option<Settings> {
+    let command = args.get_cloned(0) ?? "serve"
+    let commands: Vec<str> = ["serve", "scrape", "enrich", "generate", "audit", "archive", "purge", "ensure-index", "trigger", "split-cockburn", "reattribute-cockburn-history"]
+    if !commands.contains(command) || port == 0 || port > 65535 { return .None }
+    let options: Map<str, str> = Map.new()
+    let apply = false
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i].clone()
+        i += 1
+        if flag == "--apply" || flag == "--dry-run" {
+            apply = flag == "--apply"
+            continue
+        }
+        let allowed: Vec<str> = ["--gym", "--confidence", "--from", "--to", "--lookback", "--retention-days", "--min-score"]
+        if !allowed.contains(flag) || i == args.len() { return .None }
+        let name = if flag == "--min-score" { "minScore" } else { flag[2..flag.len()].clone() }
+        options.insert(move name, args[i].clone())
+        i += 1
+    }
+    let schedules: Map<str, u64> = Map.new()
+    if scheduled && command == "serve" {
+        schedules.insert("Scrape", 300)
+        schedules.insert("Enrichment", 172800)
+        schedules.insert("Archive", 604800)
+        schedules.insert("Replay", 60)
+        schedules.insert("Counter", 1800)
+    }
+    .Some(Settings { command: command, options: options, apply: apply, port: port, schedules: schedules })
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "3001") ?? 0
+    let enabled = (std.sys.Env.var("SCHEDULER_ENABLED") ?? "1") == "1"
+    let .Some(config) = configure(std.os.args(), port, enabled) else {
+        std.sys.Stdio.eprintln("Invalid command, options or PORT")
+        return 2
+    }
+    provide { Host } {
+        Host.serve(std.json.encode(config))
+    }
+}
+
+test "maintenance is dry by default and never schedules jobs" {
+    let .Some(config) = configure(["archive"], 3001, true) else { assert false; return }
+    assert !config.apply
+    assert config.schedules.is_empty()
+}

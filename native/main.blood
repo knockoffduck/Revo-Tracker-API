@@ -1,0 +1,43 @@
+namespace native
+
+@derive(Copy, std.Json)
+priv struct Sample {
+    priv minute: u64
+    priv count: u64
+}
+
+priv fn aggregate(samples: Vec<Sample>) -> Vec<u64> {
+    let totals: Vec<u64> = []
+    for _ in 0..1344 {
+        totals.push(0)
+    }
+    for s in samples {
+        if s.count == 0 { continue }
+        // Unix epoch was Thursday. Each Sunday-first quarter stores sum and sample count.
+        let index = slot(s.minute) * 2
+        totals[index] += s.count
+        totals[index + 1] += 1
+    }
+    totals
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let input = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut input)? > 0 {}
+    let data = input.to_str() ?? ""
+    let groups: Vec<Vec<Sample>> = std.json.decode(data) catch {
+        std.json.Bad { .. } => { return 1 }
+    }
+    let results: Vec<Vec<u64>> = []
+    for group in groups {
+        results.push(aggregate(group))
+    }
+    std.sys.Stdio.write_out(std.json.encode(results))?
+    0
+}
+
+test "Sunday wraps and zeros do not contribute" {
+    let totals = aggregate([Sample { minute: 4320, count: 7 }, Sample { minute: 4334, count: 0 }])
+    assert totals[0] == 7
+    assert totals[1] == 1
+}

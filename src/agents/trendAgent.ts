@@ -72,71 +72,8 @@ export interface GymTrendResult {
 
 // Configuration
 const DEFAULT_LOOKBACK_DAYS = 90;
-const SLOT_DURATION_MINUTES = 15;
-
-/**
- * Generates all 15-minute time slot keys for a day.
- * The result is cached since it never changes.
- */
-let _timeSlots: string[] | null = null;
-export const generateTimeSlots = (): string[] => {
-	if (_timeSlots) return _timeSlots;
-	const slots: string[] = [];
-	for (let hour = 0; hour < 24; hour++) {
-		for (let minute = 0; minute < 60; minute += SLOT_DURATION_MINUTES) {
-			const timeStr = `${hour.toString().padStart(2, "0")}:${minute.toString().padStart(2, "0")}`;
-			slots.push(timeStr);
-		}
-	}
-	_timeSlots = slots;
-	return slots;
-};
-
-/**
- * Helper to get local time parts from a date string and timezone.
- * Formatters are cached per timezone to avoid re-creating them for every record.
- */
-const formatterCache = new Map<string, Intl.DateTimeFormat>();
-
-const WEEKDAY_MAP: Record<string, number> = {
-	Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6,
-};
-
-const getFormatter = (timeZone: string): Intl.DateTimeFormat => {
-	let fmt = formatterCache.get(timeZone);
-	if (!fmt) {
-		fmt = new Intl.DateTimeFormat("en-US", {
-			timeZone,
-			weekday: "short",
-			hour: "numeric",
-			minute: "numeric",
-			hourCycle: "h23",
-		});
-		formatterCache.set(timeZone, fmt);
-	}
-	return fmt;
-};
-
-export const getLocalTimeParts = (dateStr: string, timeZone: string) => {
-	const utcDate = new Date(dateStr.endsWith("Z") ? dateStr : dateStr + "Z");
-
-	const formatter = getFormatter(timeZone);
-
-	const parts = formatter.formatToParts(utcDate);
-	const partMap = new Map(parts.map((p) => [p.type, p.value]));
-
-	const dayStr = partMap.get("weekday")!;
-	const hourStr = partMap.get("hour")!;
-	const minuteStr = partMap.get("minute")!;
-
-	const minuteNum = parseInt(minuteStr, 10);
-	const roundedMinute = Math.floor(minuteNum / SLOT_DURATION_MINUTES) * SLOT_DURATION_MINUTES;
-
-	return {
-		dayOfWeek: WEEKDAY_MAP[dayStr],
-		timeSlot: `${hourStr.padStart(2, "0")}:${roundedMinute.toString().padStart(2, "0")}`,
-	};
-};
+import { calculateGroups, SLOT_DURATION_MINUTES, generateTimeSlots, calculateTrends } from "./trendCalculation";
+export { generateTimeSlots, calculateTrends, getLocalTimeParts } from "./trendCalculation";
 
 /**
  * Fetches raw gym count records for a SINGLE gym
@@ -162,46 +99,6 @@ const readRange = async (gymId: string, start: number, end: number) => {
 	});
 
 	return records;
-};
-
-/**
- * Calculates trends for a single gym given its records and timezone
- */
-export const calculateTrends = (
-	records: Array<{ created: string; count: number }>,
-	timezone: string
-): Map<number, Map<string, { sum: number; count: number }>> => {
-	// Map: dayOfWeek → timeSlot → { sum, count }
-	const dayMap = new Map<number, Map<string, { sum: number; count: number }>>();
-
-	for (const record of records) {
-		// Skip zero/negative counts so trend averages only reflect periods when the gym
-		// was actually open and reporting members (0 usually means closed or missing data).
-		if (record.count <= 0) {
-			continue;
-		}
-
-		try {
-			const { dayOfWeek, timeSlot } = getLocalTimeParts(record.created, timezone);
-
-			if (!dayMap.has(dayOfWeek)) {
-				dayMap.set(dayOfWeek, new Map());
-			}
-			const slotMap = dayMap.get(dayOfWeek)!;
-
-			if (!slotMap.has(timeSlot)) {
-				slotMap.set(timeSlot, { sum: 0, count: 0 });
-			}
-			const slotData = slotMap.get(timeSlot)!;
-
-			slotData.sum += record.count;
-			slotData.count += 1;
-		} catch (error) {
-			continue;
-		}
-	}
-
-	return dayMap;
 };
 
 /**
@@ -304,6 +201,8 @@ export const processGymTrends = async (
 			`v1-${gym.id}-${gym.timezone}-${SLOT_DURATION_MINUTES}`, end - lookbackDays * 86400000, end,
 			(from, until) => readRange(gym.id, from, until),
 			records => calculateTrends(records, gym.timezone),
+			undefined,
+			groups => calculateGroups(groups, gym.timezone),
 		);
 		if (!rows) return { success: false, error: `No data for ${gym.name} (${gym.id})` };
 		const existing = await pb.collection("gym_trend_cache").getFullList({

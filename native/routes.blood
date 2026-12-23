@@ -1,0 +1,54 @@
+namespace native
+
+// Return a stable operation name to the HTTP adapter. Unknown methods fail closed.
+priv fn operation(method: str, path: str) -> str {
+    if method == "POST" {
+        return match path {
+            "/admin/gyms/trends/generate-stream" => "generate-stream"
+            "/admin/gyms/trends/generate-for-gyms-stream" => "selected-stream"
+            "/admin/scripts/audit" => "audit"
+            _ => ""
+        }
+    }
+    if method == "PATCH" || method == "DELETE" {
+        if path.starts_with("/admin/users/") { return "users" }
+        return ""
+    }
+    if method != "GET" { return "" }
+    match path {
+        "/" => "health"
+        "/gyms/counter-status" => "counter"
+        "/gyms/stats/latest" => "latest"
+        "/gyms/replay" => "replay"
+        "/gyms/snapshot" => "snapshot"
+        "/gyms/update" => "enrich"
+        "/gyms/stats/update" => "scrape"
+        "/gyms/trends/generate" => "generate"
+        "/gyms/trends" => "trends"
+        "/admin/health" => "admin-health"
+        "/admin/performance" => "metrics"
+        "/admin/users" => "users"
+        "/admin/logs/reports" => "reports"
+        "/admin/logs/scrape" => "history"
+        "/admin/logs/stream" => "logs"
+        "/admin/gyms/stats/latest-stream" => "latest-stream"
+        "/admin/gyms/update-stream" => "enrich-stream"
+        "/admin/gyms/stats/update-stream" => "scrape-stream"
+        p if p.starts_with("/gyms/trends/") => "gym-trends"
+        p if p.starts_with("/admin/logs/reports/") => "report"
+        _ => ""
+    }
+}
+
+@export("rv_route")
+pub fn route(method: [u8], path: [u8], mut out: [u8]) -> u64 {
+    let verb = std.text.from_utf8_slice(method) ?? ""
+    let uri = std.text.from_utf8_slice(path) ?? ""
+    write_result(operation(verb, uri), mut out)
+}
+
+test "generation takes priority over gym IDs" {
+    assert operation("GET", "/gyms/trends/generate") == "generate"
+    assert operation("GET", "/gyms/trends/0123") == "gym-trends"
+    assert operation("DELETE", "/gyms/update") == ""
+}
