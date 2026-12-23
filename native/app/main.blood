@@ -40,6 +40,7 @@ priv fn configure(args: Vec<str>, port: u64, scheduled: bool) -> Option<Settings
         schedules.insert("Archive", 604800)
         schedules.insert("Replay", 60)
         schedules.insert("Counter", 1800)
+        schedules.insert("Trends", 3600)
     }
     .Some(Settings { command: command, options: options, apply: apply, port: port, schedules: schedules })
 }

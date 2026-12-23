@@ -1,6 +1,9 @@
 #pragma once
 #include "scraper.hpp"
+#include <atomic>
+#include <climits>
 #include <unicode/timezone.h>
+
 struct Zone {
   unique_ptr<icu::TimeZone> tz;
   explicit Zone(string name)
@@ -18,272 +21,637 @@ struct Zone {
     return utc + (raw + dst) / 1000;
   }
 };
-string range(time_t start, time_t end) {
-  return "created>='" + stamp(start) + "' && created<'" + stamp(end) + "'";
-}
-J replay() {
-  PB db;
-  time_t end = (time(nullptr) - 120) / 1800 * 1800;
-  map<string, Zone> clocks;
-  for (auto &g : db.list(gyms, "active=true", "id,timezone"))
-    clocks.try_emplace(g.at("id").get<string>(), g.value("timezone", ""));
-  J hours = J::array();
-  for (auto &r : db.list(counts, range(end - 27 * 3600, end),
-                         "gym_id,created,count,percentage")) {
-    auto id = r.at("gym_id").get<string>();
-    if (!clocks.count(id) || r["count"].is_null())
-      continue;
-    hours.push_back({{"id", ident(id)},
-                     {"hour", stamp(clocks.at(id).local(epoch(r.at("created"))),
-                                    "%Y-%m-%dT%H")},
-                     {"count", r["count"]},
-                     {"percentage", r["percentage"]}});
+
+struct CachedString {
+  mutex m;
+  string value;
+  time_t expires = 0;
+  string get(int ttl, const function<string()> &load) {
+    lock_guard lock(m);
+    auto now = time(nullptr);
+    if (value.empty() || expires <= now) {
+      value = load();
+      expires = now + ttl;
+    }
+    return value;
   }
-  string input = hours.dump();
-  vector<uint8_t> out(input.size() * 2 + 100);
-  auto n = rv_replay((const uint8_t *)input.data(), input.size(), out.data(),
-                     out.size());
-  if (!n)
-    throw runtime_error("Replay failed");
-  J data = J::object();
-  for (auto &h : J::parse(out.begin(), out.begin() + n))
-    data[h.at("id").get<string>()][h.at("hour").get<string>()] =
-        J::array({h["count"], h.value("percentage", J(nullptr))});
-  return {{"until", end * 1000}, {"data", data}};
-}
-struct Mirror {
-  unique_ptr<MYSQL, decltype(&mysql_close)> db{nullptr, mysql_close};
-  Mirror() {
-    auto url = env("TREND_MYSQL_URL");
-    if (url.empty())
-      return;
-    unique_ptr<CURLU, decltype(&curl_url_cleanup)> u(curl_url(),
-                                                     curl_url_cleanup);
-    if (curl_url_set(u.get(), CURLUPART_URL, url.c_str(),
-                     CURLU_NON_SUPPORT_SCHEME))
-      throw runtime_error("Invalid database URL");
-    auto get = [&](CURLUPart part) {
-      char *v = nullptr;
-      if (curl_url_get(u.get(), part, &v, CURLU_URLDECODE))
-        return string();
-      string s(v);
-      curl_free(v);
-      return s;
-    };
-    string port = get(CURLUPART_PORT);
-    db.reset(mysql_init(nullptr));
-    if (!db || get(CURLUPART_SCHEME) != "mysql" ||
-        !mysql_real_connect(db.get(), get(CURLUPART_HOST).c_str(),
-                            get(CURLUPART_USER).c_str(),
-                            get(CURLUPART_PASSWORD).c_str(),
-                            get(CURLUPART_PATH).substr(1).c_str(),
-                            port.empty() ? 3306 : stoi(port), nullptr, 0))
-      throw runtime_error("MySQL unavailable");
-  }
-  void write(string id, int day, const J &slots) {
-    if (!db)
-      return;
-    // Both id and slots are restricted to the internal generated week format.
-    string sql = "INSERT INTO gym_trend_cache (gym_id,day_of_week,trend_data) "
-                 "VALUES ('" +
-                 ident(id) + "'," + to_string(day) + ",'" + slots.dump() +
-                 "') ON DUPLICATE KEY UPDATE "
-                 "trend_data=VALUES(trend_data),updated_at=CURRENT_TIMESTAMP";
-    if (mysql_query(db.get(), sql.c_str()))
-      throw runtime_error("MySQL write failed");
+  void clear() {
+    lock_guard lock(m);
+    value.clear();
+    expires = 0;
   }
 };
-#include "rolling.hpp"
-J generate(int days, J selected = J::array()) {
-  if (days < 1 || days > 3660)
-    throw runtime_error("Invalid lookback");
-  PB db;
-  Mirror mirror;
-  int processed = 0;
-  time_t end = time(nullptr);
-  for (auto &g : db.list(gyms, "active=true")) {
-    string id = ident(g.at("id"));
-    if (!selected.empty() &&
-        find(selected.begin(), selected.end(), id) == selected.end())
-      continue;
-    Zone tz(g.value("timezone", ""));
-    array<uint64_t, 1344> totals{};
-    auto filter = "gym_id='" + id + "'";
-    if (!rolling(db, id, g.value("timezone", ""), tz, end - days * 86400L, end,
-                 totals))
-      continue;
-    vector<uint8_t> buf(128000);
-    auto n = rv_week(totals.data(), totals.size(), buf.data(), buf.size());
-    if (!n)
-      throw runtime_error("Trend calculation failed");
-    auto week = J::parse(buf.begin(), buf.begin() + n);
-    map<int, string> existing;
-    for (auto &r : db.list(cache, filter, "id,day_of_week"))
-      existing[r.at("day_of_week").get<int>()] = r.at("id");
-    for (int i = 0; i < 7; i++) {
-      db.write(cache,
-               {{"gym_id", id},
-                {"day_of_week", i},
-                {"trend_data", week.at(i)},
-                {"updated_at", stamp()}},
-               existing[i]);
-      mirror.write(id, i, week.at(i));
-    }
-    processed++;
+CachedString snapshotCache, latestCache, replayCache, trendCache, counterCache;
+atomic<long long> replayUntil{0};
+mutex trendByIdLock;
+map<string, pair<time_t, string>> trendByIdCache;
+mutex dayLock;
+map<string, pair<time_t, string>> dayCache;
+
+void clearDataCaches() {
+  snapshotCache.clear();
+  latestCache.clear();
+  replayCache.clear();
+  trendCache.clear();
+  {
+    lock_guard lock(trendByIdLock);
+    trendByIdCache.clear();
   }
-  return {{"gymsProcessed", processed}};
-}
-J archive(int days, bool apply) {
-  if (days < 1 || days > 3660)
-    throw runtime_error("Invalid retention");
-  PB db;
-  int total = 0;
-  string filter = "created<'" + stamp(time(nullptr) - days * 86400L) + "'";
-  if (!apply)
-    return {{"eligible", db.list(counts, filter, "id").size()}};
-  for (;;) {
-    auto rows = db.list(counts, filter, "id", "created", 200);
-    if (rows.empty())
-      break;
-    for (auto &r : rows) {
-      db.call(counts + "/records/" + ident(r.at("id")), "DELETE");
-      total++;
-    }
+  {
+    lock_guard lock(dayLock);
+    dayCache.clear();
   }
-  return {{"deleted", total}};
-}
-J audit(J options) {
-  bool apply = options.value("apply", false);
-  PB db;
-  J proposals = J::array();
-  string target = options.value("gym", "");
-  auto threshold = map<string, int>{{"high", 3}, {"medium", 2}, {"all", 1}}.at(
-      options.value("confidence", "high"));
-  for (auto &g : db.list(gyms, "active=true")) {
-    if (!target.empty() && target != g.at("name"))
-      continue;
-    string filter = "gym_id='" + ident(g.at("id")) + "'";
-    Zone tz(g.value("timezone", ""));
-    map<int, pair<int, int>> lookup;
-    for (auto &day : db.list(cache, filter)) {
-      for (auto &s : day.at("trend_data")) {
-        string key = s.at("time");
-        auto &v = lookup[day.at("day_of_week").get<int>() * 48 +
-                         stoi(key.substr(0, 2)) * 2 + stoi(key.substr(3)) / 30];
-        int samples = s.at("sampleCount");
-        v.first += samples * s.at("average").get<int>();
-        v.second += samples;
-      }
-    }
-    auto rows = db.list(counts, filter, "id,created,count", "created");
-    for (size_t i = 0; i < rows.size(); i++) {
-      auto &r = rows[i];
-      if (r.at("count") != 0)
-        continue;
-      auto local = tz.local(epoch(r.at("created")));
-      auto date = stamp(local, "%Y-%m-%d");
-      if (date < options.value("from", "") ||
-          date > options.value("to", "9999-12-31"))
-        continue;
-      auto [sum, n] = lookup[(local / 1800 + 192) % 336];
-      if (!n)
-        continue;
-      int prev = i ? rows[i - 1].at("count").get<int>() : -1,
-          next = i + 1 < rows.size() ? rows[i + 1].at("count").get<int>() : -1;
-      int count = rv_repair((sum + n / 2) / n, n, max(0, prev), max(0, next),
-                            prev == 0 || next == 0, threshold,
-                            options.value("minScore", 30));
-      if (!count)
-        continue;
-      double size = g.value("area_size", 0.0);
-      J patch = {
-          {"count", count},
-          {"ratio", size / count},
-          {"percentage", size > 0 ? min(100., count * 1000. / size) : 0.}};
-      proposals.push_back({{"gym", g["name"]},
-                           {"id", r["id"]},
-                           {"created", r["created"]},
-                           {"patch", patch}});
-      if (apply)
-        db.write(counts, patch, r.at("id"));
-    }
-  }
-  J report = {{"generatedAt", stamp()},
-              {"mode", apply ? "apply" : "dry-run"},
-              {"proposals", proposals},
-              {"summary", {{"proposals", proposals.size()}}}};
-  save("reports/stat-audit-" + to_string(time(nullptr)) + ".json", report);
-  return report;
 }
 
-J cockburn(bool split, bool apply) {
-  PB db;
-  array<J, 2> sites;
-  array<string, 2> ids;
-  auto records = db.list(gyms);
-  for (int i = 0; i < 2; ++i) {
-    uint8_t buffer[1024];
-    auto n = rv_location(i != 0, buffer, sizeof buffer);
-    sites[i] = J::parse(buffer, buffer + n);
-    for (auto &g : records) {
-      if (normalize(g.at("name")) != normalize(sites[i].at("name")))
-        continue;
-      if (!ids[i].empty())
-        throw runtime_error("Ambiguous Cockburn record");
-      ids[i] = ident(g.at("id"));
-      if (i == 0)
-        for (auto key : {"latitude", "longitude"})
-          if (g.contains(key))
-            sites[0][key] = g[key];
-    }
+string prepareSnapshotJson() {
+  auto latest = query(
+      "SELECT captured, payload FROM tracker_snapshot ORDER BY captured DESC LIMIT 1");
+  if (!latest.rows())
+    throw runtime_error("Awaiting first import");
+  string captured = latest.text(0, 0);
+  J payload = J::parse(latest.text(0, 1));
+  string timestamp = payload.value("timestamp", captured);
+  J gyms = payload.value("gyms", J::array());
+  auto hoursRows = query(
+      "WITH local AS ("
+      " SELECT gym_id, members, percentage, captured AT TIME ZONE g.timezone AS wall,"
+      " $1::timestamptz AT TIME ZONE g.timezone AS clock"
+      " FROM tracker_reading JOIN jsonb_to_recordset($2::jsonb) AS g(id text,timezone text)"
+      " ON g.id=gym_id"
+      " WHERE captured BETWEEN $1::timestamptz - interval '27 hours' AND $1::timestamptz"
+      ") SELECT gym_id, extract(hour from wall)::int AS hour,"
+      " round(avg(members))::int AS count, avg(percentage) AS percentage"
+      " FROM local WHERE wall::date=clock::date AND wall<date_trunc('hour',clock)"
+      " GROUP BY gym_id,hour",
+      {timestamp, gyms.dump()});
+  J hours = J::object();
+  for (int i = 0; i < hoursRows.rows(); i++) {
+    string id = hoursRows.text(i, 0);
+    if (!hours.contains(id))
+      hours[id] = J::object();
+    J value = {{"count", hoursRows.num(i, 2)}};
+    if (hoursRows.null(i, 3))
+      value["percentage"] = nullptr;
+    else
+      value["percentage"] = hoursRows.dbl(i, 3);
+    hours[id][hoursRows.text(i, 1)] = move(value);
   }
-  if (ids[0].empty())
-    throw runtime_error("Missing Cockburn");
-  for (auto key : {"latitude", "longitude"})
-    if (sites[0].contains(key))
-      sites[1][key] = sites[0][key];
-  if (split) {
-    if (ids[1].empty()) {
-      string seed = "Cockburn (Original)6164";
-      string id =
-          to_string(rv_gym_id((const uint8_t *)seed.data(), seed.size()));
-      for (auto &g : records)
-        if (g.at("id") == id)
-          throw runtime_error("Gym ID collision");
-      sites[1]["id"] = id;
+  payload["timestamp"] = timestamp;
+  payload["hours"] = hours;
+  return payload.dump();
+}
+string snapshotJson() {
+  return snapshotCache.get(15, prepareSnapshotJson);
+}
+string latestJson() {
+  return latestCache.get(15, [] {
+    J payload = J::parse(prepareSnapshotJson());
+    J records = payload.value("records", J::array());
+    stable_sort(records.begin(), records.end(), [](const J &a, const J &b) {
+      double av = a.contains("percentage") && a["percentage"].is_number()
+                      ? a["percentage"].get<double>()
+                      : 0;
+      double bv = b.contains("percentage") && b["percentage"].is_number()
+                      ? b["percentage"].get<double>()
+                      : 0;
+      return av > bv;
+    });
+    return okJson(records).dump();
+  });
+}
+string replayJson() {
+  return replayCache.get(60, [] {
+    time_t until = (time(nullptr) - 120) / 1800 * 1800;
+    replayUntil = (long long)until * 1000;
+    string cut = stamp(until, "%Y-%m-%dT%H:%M:%S.000Z");
+    auto rows = query(
+        "SELECT r.gym_id,"
+        " to_char(date_trunc('hour', r.captured AT TIME ZONE g.timezone), "
+        " 'YYYY-MM-DD\"T\"HH24') AS key,"
+        " round(avg(r.members))::int AS count, avg(r.percentage) AS percentage"
+        " FROM tracker_reading r JOIN tracker_gym g ON g.id=r.gym_id"
+        " WHERE r.captured >= now() - interval '27 hours'"
+        " AND r.captured < $1::timestamptz GROUP BY 1,2",
+        {cut});
+    J data = J::object();
+    for (int i = 0; i < rows.rows(); i++) {
+      string id = rows.text(i, 0);
+      J value = J::array({rows.num(i, 2), rows.null(i, 3) ? J(nullptr) : J(rows.dbl(i, 3))});
+      data[id][rows.text(i, 1)] = move(value);
     }
-    for (int i : {1, 0}) {
-      sites[i]["last_updated"] = stamp();
-      if (apply)
-        db.write(gyms, sites[i], ids[i]);
-    }
-    return {{"apply", apply}, {"sites", sites}};
+    return J({{"at", (long long)time(nullptr) * 1000},
+              {"until", (long long)until * 1000},
+              {"data", data}}).dump();
+  });
+}
+
+string trendsAllJson() {
+  return trendCache.get(60, [] {
+    auto rows = query("SELECT gym_id,payload FROM tracker_trends");
+    J data = J::object();
+    for (int i = 0; i < rows.rows(); i++)
+      data[rows.text(i, 0)] = J::parse(rows.text(i, 1));
+    return okJson(data).dump();
+  });
+}
+string gymTrendJson(const string &id) {
+  {
+    lock_guard lock(trendByIdLock);
+    auto it = trendByIdCache.find(id);
+    if (it != trendByIdCache.end() && it->second.first > time(nullptr))
+      return it->second.second;
   }
-  if (ids[1].empty())
-    throw runtime_error("Missing Cockburn (Original)");
-  size_t changed = 0;
-  for (auto &r :
-       db.list(counts, "gym_id='" + ids[0] + "' || gym_id='" + ids[1] + "'",
-               "id,gym_id,created")) {
-    string date = r.at("created");
-    epoch(date);
-    date[10] = ' ';
-    int dest = rv_original((const uint8_t *)date.data(), date.size()) ? 1 : 0;
-    if (r.at("gym_id") == ids[dest])
+  auto rows = query("SELECT payload FROM tracker_trends WHERE gym_id=$1", {id});
+  string out;
+  if (!rows.rows())
+    out = J({{"message", "Failed"},
+             {"error", "No trend data found for gym " + id +
+                           ". Run /gyms/trends/generate first."}})
+              .dump();
+  else
+    out = okJson(J::parse(rows.text(0, 0))).dump();
+  {
+    lock_guard lock(trendByIdLock);
+    if (trendByIdCache.size() > 2000)
+      trendByIdCache.clear();
+    trendByIdCache[id] = {time(nullptr) + 60, out};
+  }
+  return out;
+}
+string dayJson(const string &id, const string &date) {
+  string key = id + "/" + date;
+  {
+    lock_guard lock(dayLock);
+    auto it = dayCache.find(key);
+    if (it != dayCache.end() && it->second.first > time(nullptr))
+      return it->second.second;
+  }
+  static const regex dateRe(R"(^\d{4}-\d\d-\d\d$)");
+  bool validDate = regex_match(date, dateRe) && date.compare(0, 5, "0000-") != 0;
+  if (validDate) {
+    tm t{};
+    if (!strptime(date.c_str(), "%Y-%m-%d", &t)) validDate = false;
+    time_t stampValue = timegm(&t);
+    tm check{};
+    gmtime_r(&stampValue, &check);
+    char formatted[16];
+    snprintf(formatted, sizeof formatted, "%04d-%02d-%02d",
+             check.tm_year + 1900, check.tm_mon + 1, check.tm_mday);
+    if (date != formatted) validDate = false;
+  }
+  if (!validDate) {
+    auto rows = query("SELECT 1 FROM tracker_gym WHERE id=$1", {id});
+    if (!rows.rows())
+      return "";
+    return J({{"error", "Invalid date"}}).dump();
+  }
+  auto gym = query("SELECT timezone FROM tracker_gym WHERE id=$1", {id});
+  if (!gym.rows())
+    return "";
+  string zone = gym.text(0, 0);
+  auto rows = query(
+      "SELECT to_char(captured AT TIME ZONE $1,'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') "
+      "AS created, members AS count FROM tracker_reading"
+      " WHERE gym_id=$2 AND captured >= ($3::date::timestamp AT TIME ZONE $1)"
+      " AND captured < (($3::date + 1)::timestamp AT TIME ZONE $1)"
+      " ORDER BY captured",
+      {zone, id, date});
+  auto trend = query("SELECT payload FROM tracker_trends WHERE gym_id=$1", {id});
+  J list = J::array();
+  for (int i = 0; i < rows.rows(); i++)
+    list.push_back({{"created", rows.text(i, 0)}, {"count", rows.num(i, 1)}});
+  J payload = trend.rows() && !trend.null(0, 0)
+                  ? J::parse(trend.text(0, 0))
+                  : J::array();
+  string out = J({{"rows", list}, {"trends", payload}}).dump();
+  {
+    lock_guard lock(dayLock);
+    if (dayCache.size() > 5000)
+      dayCache.clear();
+    dayCache[key] = {time(nullptr) + 60, out};
+  }
+  return out;
+}
+
+J checkCounter() {
+  bool reachable = false;
+  try {
+    auto response = request(portalUrl(), "GET", nullptr, "", false, false);
+    (void)response;
+    reachable = true;
+  } catch (const HttpError &e) {
+    reachable = e.code < 500;
+  } catch (...) {
+    reachable = false;
+  }
+  return {{"reachable", reachable},
+          {"checkedAt", stampms()}};
+}
+string counterJson() {
+  return counterCache.get(1800, [] { return checkCounter().dump(); });
+}
+
+J generateTrends(int days, J selected = J::array()) {
+  if (days < 1 || days > 3660)
+    throw runtime_error("Lookback must be 1–3660 days");
+  string cutoff = stamp(time(nullptr) - days * 86400L,
+                        "%Y-%m-%dT%H:%M:%S.000Z");
+  auto gymResult = query("SELECT id FROM tracker_gym WHERE active=true ORDER BY name");
+  vector<string> gyms;
+  set<string> wanted;
+  for (auto &id : selected)
+    if (id.is_string())
+      wanted.insert(id.get<string>());
+  for (int i = 0; i < gymResult.rows(); i++) {
+    string id = gymResult.text(i, 0);
+    if (wanted.empty() || wanted.count(id))
+      gyms.push_back(id);
+  }
+  map<string, array<uint64_t, 1344>> totals;
+  for (auto &id : gyms) {
+    array<uint64_t, 1344> empty{};
+    totals[id] = empty;
+  }
+  string sql =
+      "SELECT r.gym_id, extract(dow FROM ts)::int AS dow,"
+      " to_char(date_trunc('hour', ts) + floor(extract(minute FROM ts)/15)::int"
+      " * interval '15 minutes', 'HH24:MI') AS slot,"
+      " round(avg(r.members))::int AS average, count(*)::int AS sample"
+      " FROM (SELECT r.gym_id, r.captured AT TIME ZONE g.timezone AS ts, r.members"
+      "   FROM tracker_reading r JOIN tracker_gym g ON g.id=r.gym_id"
+      "   WHERE r.captured >= $1::timestamptz AND r.members > 0 AND g.active=true"
+      " ) r GROUP BY 1,2,3";
+  vector<optional<string>> params{cutoff};
+  auto rows = query(sql, params);
+  int skipped = 0;
+  for (int i = 0; i < rows.rows(); i++) {
+    string id = rows.text(i, 0);
+    auto it = totals.find(id);
+    if (it == totals.end()) {
+      skipped++;
       continue;
-    if (apply)
-      try {
-        db.write(counts,
-                 {{"gym_id", ids[dest]},
-                  {"gym_id_rel", ids[dest]},
-                  {"gym_name", sites[dest].at("name")}},
-                 r.at("id"));
-      } catch (HttpError &e) {
-        if (e.code == 404)
-          continue;
-        throw;
-      }
-    changed++;
+    }
+    int dow = rows.num(i, 1);
+    string slot = rows.text(i, 2);
+    int hour = stoi(slot.substr(0, 2));
+    int minute = stoi(slot.substr(3, 2));
+    int avg = rows.num(i, 3);
+    int sample = rows.num(i, 4);
+    size_t index = (dow * 96 + hour * 4 + minute / 15) * 2;
+    if (index + 1 < 1344 && avg > 0 && sample > 0) {
+      it->second[index] += (uint64_t)avg * sample;
+      it->second[index + 1] += sample;
+    }
   }
-  return {{"apply", apply}, {"rows", changed}};
+  J payloads = J::array();
+  for (auto &id : gyms) {
+    vector<uint8_t> buffer(200000);
+    auto n = rv_week(totals[id].data(), 1344, buffer.data(), buffer.size());
+    if (!n)
+      throw runtime_error("Trend calculation failed");
+    payloads.push_back(
+        {{"gym_id", id}, {"payload", J::parse(buffer.begin(), buffer.begin() + n)}});
+  }
+  if (!payloads.empty()) {
+    PgTx tx;
+    exec("INSERT INTO tracker_trends(gym_id,payload,updated)"
+         " SELECT gym_id,payload,now() FROM jsonb_to_recordset($1::jsonb)"
+         " AS t(gym_id text,payload jsonb)"
+         " ON CONFLICT(gym_id) DO UPDATE SET payload=excluded.payload,updated=now()",
+         {payloads.dump()});
+    tx.commit();
+  }
+  clearDataCaches();
+  return {{"gymsProcessed", gyms.size()}, {"errors", J::array()}};
+}
+
+J archiveReadings(int days, bool apply) {
+  if (days < 1 || days > 3660)
+    throw runtime_error("Invalid retention");
+  string cutoff = stamp(time(nullptr) - days * 86400L,
+                        "%Y-%m-%dT%H:%M:%S.000Z");
+  if (!apply) {
+    auto r = query("SELECT count(*)::int FROM tracker_reading WHERE captured < $1::timestamptz",
+                   {cutoff});
+    return {{"eligible", r.num(0, 0)}};
+  }
+  auto r = query("DELETE FROM tracker_reading WHERE captured < $1::timestamptz",
+                 {cutoff});
+  return {{"deleted", atoll(PQcmdTuples(r.res))}};
+}
+
+// ---- Stat audit ------------------------------------------------------------
+struct AuditCalendar {
+  Zone tz;
+  explicit AuditCalendar(string name) : tz(name) {}
+  struct Part {
+    int dow;
+    string slot;
+    string localDate;
+    string localTimestamp;
+  };
+  Part at(const string &iso) const {
+    time_t utc = epoch(iso);
+    time_t local = const_cast<Zone &>(tz).local(utc);
+    tm x{};
+    gmtime_r(&local, &x);
+    int rounded = (x.tm_min / 30) * 30;
+    char date[16], slot[8], ts[24];
+    snprintf(date, sizeof date, "%04d-%02d-%02d", x.tm_year + 1900,
+             x.tm_mon + 1, x.tm_mday);
+    snprintf(slot, sizeof slot, "%02d:%02d", x.tm_hour, rounded);
+    snprintf(ts, sizeof ts, "%04d-%02d-%02d %02d:%02d", x.tm_year + 1900,
+             x.tm_mon + 1, x.tm_mday, x.tm_hour, x.tm_min);
+    return {x.tm_wday, slot, date, ts};
+  }
+};
+struct AuditRow {
+  string id, gymId, gymName, created;
+  int count;
+  double ratio, percentage;
+};
+pair<double, double> auditRatios(double size, int count) {
+  if (size <= 0 || count <= 0)
+    return {0.0, 0.0};
+  double ratio = size / count;
+  double pct = min((count / (size / 10.0)) * 100.0, 100.0);
+  return {ratio, pct};
+}
+J runAudit(const J &input) {
+  bool apply = input.value("apply", false);
+  string gymFilter = input.value("gym", string(""));
+  string from = input.value("from", string(""));
+  string to = input.value("to", string(""));
+  int minScore = input.contains("minScore") && input["minScore"].is_number()
+                     ? input["minScore"].get<int>()
+                     : 30;
+  string confidence = input.value("confidence", string("high"));
+  if (confidence != "high" && confidence != "medium" && confidence != "all")
+    throw runtime_error("Unsupported confidence value: " + confidence);
+  string norm = normalize(gymFilter);
+  auto gymRows = query("SELECT id,name,timezone,area_size FROM tracker_gym ORDER BY name");
+  struct Gym { string id, name, timezone; double area; };
+  vector<Gym> gyms;
+  for (int i = 0; i < gymRows.rows(); i++) {
+    string id = gymRows.text(i, 0), name = gymRows.text(i, 1);
+    if (!gymFilter.empty() && normalize(id) != norm &&
+        normalize(name).find(norm) == string::npos)
+      continue;
+    gyms.push_back({id, name, gymRows.text(i, 2), gymRows.dbl(i, 3)});
+  }
+  if (gyms.empty())
+    throw runtime_error("No gyms matched the provided filters");
+  J gymIds = J::array();
+  map<string, Gym> byId;
+  for (auto &g : gyms) {
+    gymIds.push_back(g.id);
+    byId[g.id] = g;
+  }
+  vector<optional<string>> dateParams{
+      gymIds.dump(),
+      from.empty() ? optional<string>() : optional<string>(from),
+      to.empty() ? optional<string>() : optional<string>(to)};
+
+  // Per-gym inspected row and day counts (matches the old in-memory loop).
+  map<string, pair<int, int>> counts;
+  auto totals = query(
+      "SELECT r.gym_id, count(*)::int,"
+      " count(DISTINCT (r.captured AT TIME ZONE g.timezone)::date)::int"
+      " FROM tracker_reading r JOIN tracker_gym g ON g.id=r.gym_id"
+      " WHERE r.gym_id = ANY(ARRAY(SELECT jsonb_array_elements_text($1::jsonb)))"
+      " AND ($2::date IS NULL OR (r.captured AT TIME ZONE g.timezone)::date >= $2::date)"
+      " AND ($3::date IS NULL OR (r.captured AT TIME ZONE g.timezone)::date <= $3::date)"
+      " GROUP BY 1",
+      dateParams);
+  for (int i = 0; i < totals.rows(); i++)
+    counts[totals.text(i, 0)] = {(int)totals.num(i, 1), (int)totals.num(i, 2)};
+
+  // Only zero-occupancy rows can produce repairs. Window functions supply
+  // neighbouring counts and the contiguous zero-run length in PostgreSQL.
+  auto zeroRows = query(
+      "WITH filtered AS ("
+      " SELECT r.gym_id, g.name AS gym_name, r.captured, r.members, r.percentage,"
+      " lag(r.members) OVER (PARTITION BY r.gym_id ORDER BY r.captured) AS prev_count,"
+      " lead(r.members) OVER (PARTITION BY r.gym_id ORDER BY r.captured) AS next_count,"
+      " sum(CASE WHEN r.members<>0 THEN 1 ELSE 0 END)"
+      "   OVER (PARTITION BY r.gym_id ORDER BY r.captured) AS grp"
+      " FROM tracker_reading r JOIN tracker_gym g ON g.id=r.gym_id"
+      " WHERE r.gym_id = ANY(ARRAY(SELECT jsonb_array_elements_text($1::jsonb)))"
+      " AND ($2::date IS NULL OR (r.captured AT TIME ZONE g.timezone)::date >= $2::date)"
+      " AND ($3::date IS NULL OR (r.captured AT TIME ZONE g.timezone)::date <= $3::date)"
+      ") SELECT gym_id,"
+      " to_char(captured AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS created,"
+      " percentage, prev_count, next_count,"
+      " count(*) OVER (PARTITION BY gym_id, grp) AS zero_run"
+      " FROM filtered WHERE members=0 ORDER BY gym_name, captured",
+      dateParams);
+
+  map<string, map<int, map<string, pair<double, int>>>> trendLookup;
+  auto trendsResult = query(
+      "SELECT gym_id,payload FROM tracker_trends WHERE gym_id = ANY("
+      "ARRAY(SELECT jsonb_array_elements_text($1::jsonb)))",
+      {gymIds.dump()});
+  for (int i = 0; i < trendsResult.rows(); i++) {
+    string gymId = trendsResult.text(i, 0);
+    J payload = J::parse(trendsResult.text(i, 1));
+    if (!payload.is_array())
+      continue;
+    for (auto &day : payload) {
+      int dow = day.value("dayOfWeek", 0);
+      if (!day.contains("slots") || !day["slots"].is_array())
+        continue;
+      for (auto &slot : day["slots"]) {
+        int sample = slot.value("sampleCount", 0);
+        if (sample <= 0)
+          continue;
+        string time = slot.value("time", "");
+        int hour = stoi(time.substr(0, 2));
+        int minute = (stoi(time.substr(3, 2)) / 30) * 30;
+        char key[8];
+        snprintf(key, sizeof key, "%02d:%02d", hour, minute);
+        double avg = slot.value("average", 0.0);
+        auto &entry = trendLookup[gymId][dow][key];
+        entry.first += avg * sample;
+        entry.second += sample;
+      }
+    }
+  }
+  map<string, AuditCalendar> calendars;
+  for (auto &g : gyms)
+    calendars.try_emplace(g.id, g.timezone);
+
+  J proposals = J::array();
+  int daysScanned = 0, rowsInspected = 0, suspiciousZerosFound = 0, rowsSkipped = 0;
+  for (auto &gym : gyms) {
+    auto found = counts.find(gym.id);
+    if (found != counts.end()) {
+      rowsInspected += found->second.first;
+      daysScanned += found->second.second;
+    }
+  }
+  for (int i = 0; i < zeroRows.rows(); i++) {
+    string gymId = zeroRows.text(i, 0);
+    auto gymIt = byId.find(gymId);
+    if (gymIt == byId.end())
+      continue;
+    auto &gym = gymIt->second;
+    string created = zeroRows.text(i, 1);
+    auto local = calendars.at(gymId).at(created);
+    auto entry = trendLookup[gymId][local.dow][local.slot];
+    double trendAvg = entry.second > 0 ? round(entry.first / entry.second) : 0;
+    int trendSamples = entry.second;
+    bool hasPrev = !zeroRows.null(i, 3), hasNext = !zeroRows.null(i, 4);
+    double prev = hasPrev ? zeroRows.num(i, 3) : -1;
+    double next = hasNext ? zeroRows.num(i, 4) : -1;
+    int run = zeroRows.num(i, 5);
+    if (trendAvg < 20 || trendSamples < 4) {
+      rowsSkipped++;
+      continue;
+    }
+    bool prevStrong = prev >= 10, nextStrong = next >= 10;
+    string conf;
+    if (prevStrong && nextStrong)
+      conf = "high";
+    else if (run > 1) {
+      if (trendSamples >= 12 && trendAvg >= 25)
+        conf = "high";
+      else if (trendSamples >= 4)
+        conf = "medium";
+    }
+    if (conf.empty() && (prevStrong || nextStrong))
+      conf = "medium";
+    if (conf.empty() && trendSamples >= 4)
+      conf = "low";
+    if (conf.empty()) {
+      rowsSkipped++;
+      continue;
+    }
+    double anomaly = trendAvg + max(prev, 0.0) * 0.5 + max(next, 0.0) * 0.5;
+    if (anomaly < minScore) {
+      rowsSkipped++;
+      continue;
+    }
+    suspiciousZerosFound++;
+    int repaired = 0;
+    string method;
+    if (prev > 0 && next > 0) {
+      repaired = (int)llround((prev + next) / 2.0);
+      method = "interpolation";
+    } else if (trendAvg > 0) {
+      repaired = (int)llround(trendAvg);
+      method = "trend";
+    } else {
+      rowsSkipped++;
+      continue;
+    }
+    bool passes = confidence == "all" ||
+                  (confidence == "medium" && (conf == "high" || conf == "medium")) ||
+                  (confidence == "high" && conf == "high");
+    if (!passes)
+      continue;
+    auto [repairedRatio, repairedPct] = auditRatios(gym.area, repaired);
+    double originalPct = zeroRows.null(i, 2) ? 0.0 : zeroRows.dbl(i, 2);
+    string prevText = hasPrev ? to_string((int)prev) : "missing";
+    string nextText = hasNext ? to_string((int)next) : "missing";
+    char reason[512];
+    snprintf(reason, sizeof reason,
+             "Zero occupancy conflicts with expected trend %.0f; previous=%s; "
+             "next=%s; score=%.1f; run=%d",
+             trendAvg, prevText.c_str(), nextText.c_str(), anomaly, run);
+    proposals.push_back(
+        {{"rowId", gymId + "|" + created},
+         {"gymId", gymId},
+         {"gymName", gym.name},
+         {"utcTimestamp", created},
+         {"localTimestamp", local.localTimestamp},
+         {"localDate", local.localDate},
+         {"originalCount", 0},
+         {"repairedCount", repaired},
+         {"originalRatio", 0.0},
+         {"repairedRatio", repairedRatio},
+         {"originalPercentage", originalPct},
+         {"repairedPercentage", repairedPct},
+         {"repairMethod", method},
+         {"trendAverage", trendAvg},
+         {"trendSampleCount", trendSamples},
+         {"previousCount", hasPrev ? J((int)prev) : J(nullptr)},
+         {"nextCount", hasNext ? J((int)next) : J(nullptr)},
+         {"confidence", conf},
+         {"anomalyScore", anomaly},
+         {"zeroRunLength", run},
+         {"reason", reason}});
+  }
+  if (apply && !proposals.empty()) {
+    PgTx tx;
+    for (auto &p : proposals)
+      exec("UPDATE tracker_reading SET members=$1, percentage=$2 "
+           "WHERE gym_id=$3 AND captured=$4::timestamptz",
+           {to_string(p["repairedCount"].get<int>()),
+            to_string(p["repairedPercentage"].get<double>()),
+            p["gymId"].get<string>(), p["utcTimestamp"].get<string>()});
+    tx.commit();
+  }
+  string generatedAt = stamp(time(nullptr), "%Y-%m-%dT%H:%M:%S.000Z");
+  string safeStamp = generatedAt;
+  for (auto &c : safeStamp)
+    if (c == ':' || c == '.')
+      c = '-';
+  string filename = "stat-audit-" + safeStamp + ".json";
+  string mode = apply ? "apply" : "dry-run";
+  J report = J::object();
+  report["filename"] = filename;
+  report["generatedAt"] = generatedAt;
+  report["mode"] = mode;
+  report["filters"] = {{"gym", gymFilter.empty() ? J(nullptr) : J(gymFilter)},
+                       {"from", from.empty() ? J(nullptr) : J(from)},
+                       {"to", to.empty() ? J(nullptr) : J(to)},
+                       {"minScore", minScore},
+                       {"confidence", confidence}};
+  report["summary"] = {{"gymsScanned", (int)gyms.size()},
+                       {"daysScanned", daysScanned},
+                       {"rowsInspected", rowsInspected},
+                       {"suspiciousZerosFound", suspiciousZerosFound},
+                       {"fixesProposed", proposals.size()},
+                       {"fixesApplied", apply ? proposals.size() : 0},
+                       {"rowsSkipped", rowsSkipped}};
+  report["proposals"] = std::move(proposals);
+  // Keep the previous reports without deserialising their (possibly large)
+  // proposal arrays into this process.
+  exec(
+      "INSERT INTO tracker_state(key,value,updated_at)"
+      " VALUES('audit_reports',jsonb_build_array($1::jsonb),now())"
+      " ON CONFLICT(key) DO UPDATE SET value = ("
+      "   SELECT COALESCE(jsonb_agg(elem ORDER BY ord),'[]'::jsonb)"
+      "   FROM (SELECT elem,ord FROM jsonb_array_elements("
+      "     jsonb_build_array($1::jsonb) || COALESCE(tracker_state.value,'[]'::jsonb)"
+      "   ) WITH ORDINALITY AS x(elem,ord) ORDER BY ord LIMIT 50) s"
+      " ), updated_at=now()",
+      {report.dump()});
+  return report;
+}
+J listAuditReports() {
+  auto rows = query(
+      "SELECT COALESCE(jsonb_agg(jsonb_build_object("
+      " 'filename',elem->>'filename',"
+      " 'generatedAt',elem->>'generatedAt',"
+      " 'mode',elem->>'mode',"
+      " 'summary',elem->'summary',"
+      " 'proposalCount',COALESCE(jsonb_array_length(elem->'proposals'),0)"
+      ")),'[]'::jsonb)::text"
+      " FROM jsonb_array_elements(COALESCE("
+      "   (SELECT value FROM tracker_state WHERE key='audit_reports'),'[]'::jsonb"
+      " )) elem");
+  if (!rows.rows() || rows.null(0, 0))
+    return J::array();
+  return J::parse(rows.text(0, 0));
+}
+string getAuditReport(const string &filename) {
+  auto rows = query(
+      "SELECT elem::text FROM jsonb_array_elements(COALESCE("
+      " (SELECT value FROM tracker_state WHERE key='audit_reports'),'[]'::jsonb"
+      ")) elem WHERE elem->>'filename'=$1 LIMIT 1",
+      {filename});
+  if (!rows.rows() || rows.null(0, 0))
+    return "";
+  return rows.text(0, 0);
 }

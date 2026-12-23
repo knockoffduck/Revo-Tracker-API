@@ -1,5 +1,5 @@
 FROM ubuntu:24.04 AS build
-RUN apt-get update && apt-get install -y --no-install-recommends clang-18 g++ make curl ca-certificates libcpp-httplib-dev nlohmann-json3-dev libxml2-dev libcurl4-openssl-dev libicu-dev libmariadb-dev python3
+RUN apt-get update && apt-get install -y --no-install-recommends clang-18 g++ make curl ca-certificates libcpp-httplib-dev nlohmann-json3-dev libxml2-dev libcurl4-openssl-dev libicu-dev libpq-dev
 ARG BLOOD_VERSION=0.0.19
 ENV BLOOD_CC=clang-18 PATH="/opt/blood:${PATH}" BLOOD_CPU=generic
 RUN set -eu; mkdir /opt/blood; cd /opt/blood; \
@@ -12,15 +12,15 @@ RUN set -eu; mkdir /opt/blood; cd /opt/blood; \
     echo "$sha  blood.tar.gz" | sha256sum -c -; tar xzf blood.tar.gz
 WORKDIR /src
 COPY native/ ./
-RUN blood check && blood lint && make test
+RUN blood check && blood lint && make server && \
+    blood test --release && cd app && blood test --engine vm
 
 FROM ubuntu:24.04
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl libcpp-httplib0.14t64 libxml2 libcurl4t64 libicu74 libmariadb3 tzdata && rm -rf /var/lib/apt/lists/*
-ENV POCKETBASE_URL=https://pb.dvcklab.work TRUST_PROXY=1
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl libcpp-httplib0.14t64 libxml2 libcurl4t64 libicu74 libpq5 tzdata && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=build /src/server /src/librevo.so ./
 COPY --from=build /src/app/libtracker_io.so ./app/
-RUN mkdir -p logs/rollups reports && chown -R 1001:1001 logs reports
+RUN mkdir -p logs reports && chown -R 1001:1001 logs reports
 USER 1001:1001
 EXPOSE 3001
 ENTRYPOINT ["/app/server"]

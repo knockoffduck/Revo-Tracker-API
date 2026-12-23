@@ -2,229 +2,258 @@
 #include "jobs.hpp"
 #include "scraper.hpp"
 #include "transport.hpp"
-#include <csignal>
 #include <arpa/inet.h>
+#include <csignal>
 
-struct Cached {
-  mutex m;
-  time_t expires = 0;
-  J value;
-  J get(int ttl, function<J()> load) {
-    lock_guard lock(m);
-    if (expires <= time(nullptr)) {
-      auto fresh = load();
-      value = move(fresh);
-      expires = time(nullptr) + ttl;
-    }
-    return value;
-  }
-  void clear() {
-    lock_guard lock(m);
-    expires = 0;
-  }
-};
-Cached snapshotCache, replayCache, counterCache, trendCache;
-atomic<bool> generating = false;
-J update(bool enrich) {
-  auto out = scrape(enrich);
-  logEvent(enrich ? "Gym metadata refreshed" : "Snapshot committed");
-  snapshotCache.clear();
-  return out;
-}
-J runTrends(int days, J ids) {
+atomic<bool> generating{false};
+
+J runTrendsGuarded(int days, J selected = J::array()) {
   struct Guard {
     ~Guard() { generating = false; }
   } guard;
-  auto result = generate(days, ids);
-  logEvent("Trend generation completed");
-  trendCache.clear();
-  return result;
+  return generateTrends(days, selected);
 }
-J counter() {
-  bool reachable = true;
+
+void warmDataCaches() {
   try {
-    request(portal);
-  } catch (HttpError &e) {
-    reachable = e.code < 500;
-  } catch (...) {
-    reachable = false;
+    snapshotJson();
+    latestJson();
+  } catch (const exception &e) {
+    cerr << "Cache warm failed: " << e.what() << endl;
   }
-  return {{"reachable", reachable},
-          {"checkedAt", stamp(time(nullptr), "%Y-%m-%dT%H:%M:%S.000Z")}};
 }
-bool allowed(const Req &q) {
-  static mutex m;
-  static map<string, int> clients;
-  static time_t window = 0;
-  lock_guard lock(m);
-  auto now = time(nullptr) / 60;
-  if (window != now) {
-    window = now;
-    clients.clear();
-  }
-  // Traefik overwrites X-Real-IP. Direct deployments use the socket peer.
-  auto client = q.remote_addr;
-  if (env("TRUST_PROXY") == "1") {
-    auto address = q.get_header_value("X-Real-IP");
-    in6_addr parsed{};
-    if (inet_pton(AF_INET, address.c_str(), &parsed) == 1 ||
-        inet_pton(AF_INET6, address.c_str(), &parsed) == 1)
-      client = address;
-  }
-  return ++clients[client] <= 60;
-}
+
 void handle(const Req &q, Res &r) {
   uint8_t buf[80];
-  auto n =
-      rv_route((const uint8_t *)q.method.data(), q.method.size(),
-               (const uint8_t *)q.path.data(), q.path.size(), buf, sizeof buf);
+  auto n = rv_route((const uint8_t *)q.method.data(), q.method.size(),
+                    (const uint8_t *)q.path.data(), q.path.size(), buf,
+                    sizeof buf);
   string op((char *)buf, n);
   if (op.empty())
     return jsonReply(r, {{"message", "Not found"}}, 404);
   if (q.path.find("/admin/") == 0 && !authorized(q))
     return jsonReply(r, {{"success", false}, {"error", "Unauthorized"}}, 401);
-  if (op == "health")
-    return r.set_content("API Home", "text/plain");
-  if (op != "scrape" && op != "enrich" && !allowed(q))
-    return jsonReply(r, {{"message", "Too many requests"}}, 429);
-  auto start = chrono::steady_clock::now();
+  totalRequests++;
+  auto started = chrono::steady_clock::now();
+  struct MetricGuard {
+    string op;
+    chrono::steady_clock::time_point started;
+    bool failed = false;
+    ~MetricGuard() {
+      auto ms = chrono::duration_cast<chrono::milliseconds>(
+                    chrono::steady_clock::now() - started)
+                    .count();
+      metricRecord("http." + op, ms, failed);
+    }
+  } tracker{op, started};
   try {
+    if (op == "health")
+      return rawReply(r, "API Home", "text/plain");
     if (op == "snapshot")
-      r.set_header("Cache-Control", "public, max-age=0, must-revalidate");
-    if (op == "replay")
-      r.set_header("Cache-Control", "public, max-age=60");
+      return rawReply(r, snapshotJson(), "application/json");
     if (op == "counter")
-      jsonReply(r, counterCache.get(1800, counter));
-    else if (op == "snapshot")
-      jsonReply(r, snapshotCache.get(60, [] { return latest(true); }), 200);
-    else if (op == "latest")
-      jsonReply(r, latest(false));
-    else if (op == "replay")
-      jsonReply(r, replayCache.get(60, replay));
-    else if (op == "scrape" || op == "enrich")
-      jsonReply(r, update(op == "enrich"));
-    else if (op == "trends")
-      jsonReply(r, trendCache.get(60, [] { return trends(""); }));
-    else if (op == "gym-trends")
-      jsonReply(r, trends(q.path.substr(13)));
-    else if (op == "generate" || op == "generate-stream" ||
-             op == "selected-stream") {
-      J body = q.body.empty() ? J::object() : J::parse(q.body);
-      auto lookback = param(q, "lookback", "90");
+      return rawReply(r, counterJson(), "application/json");
+    if (op == "replay") {
+      r.set_header("Cache-Control", "public, max-age=60");
+      return rawReply(r, replayJson(), "application/json");
+    }
+    if (op == "latest")
+      return rawReply(r, latestJson(), "application/json");
+    if (op == "trends")
+      return rawReply(r, trendsAllJson(), "application/json");
+    if (op == "gym-trends") {
+      string id = q.path.substr(13);
+      string out = gymTrendJson(id);
+      J parsed = J::parse(out);
+      if (parsed.value("message", "") == "Failed")
+        return jsonReply(r, parsed, 404);
+      return rawReply(r, out, "application/json");
+    }
+    if (op == "day") {
+      string rest = q.path.substr(6);
+      auto slash = rest.find('/');
+      string id = rest.substr(0, slash);
+      string date = rest.substr(slash + 1);
+      string out = dayJson(id, date);
+      if (out.empty())
+        return jsonReply(r, {{"message", "Not found"}}, 404);
+      J parsed = J::parse(out);
+      if (parsed.contains("error"))
+        return jsonReply(r, parsed, 400);
+      return rawReply(r, out, "application/json");
+    }
+    if (op == "scrape" || op == "enrich") {
+      bool enrich = op == "enrich";
+      auto work = [enrich] {
+        auto result = scrape(enrich);
+        warmDataCaches();
+        return result;
+      };
+      bool sse = q.get_header_value("Accept").find("text/event-stream") != string::npos;
+      if (sse) {
+        return sseJob(r, [work]() {
+          return okJson(work());
+        });
+      }
+      return jsonReply(r, okJson(work()));
+    }
+    if (op == "scrape-stream" || op == "enrich-stream") {
+      bool enrich = op == "enrich-stream";
+      return sseJob(r, [enrich]() {
+        auto result = scrape(enrich);
+        warmDataCaches();
+        return okJson(result);
+      });
+    }
+    if (op == "generate") {
+      string lookback = param(q, "lookback", "90");
       if (!regex_match(lookback, regex("[0-9]{1,4}")))
-        return jsonReply(
-            r, {{"message", "Failed"}, {"error", "Invalid lookback"}}, 400);
-      int days = body.value("lookback", stoi(lookback));
+        return jsonReply(r, {{"message", "Failed"}, {"error", "Lookback must be 1–3660 days"}}, 400);
+      int days = stoi(lookback);
+      if (days < 1 || days > 3660)
+        return jsonReply(r, {{"message", "Failed"}, {"error", "Lookback must be 1–3660 days"}}, 400);
+      if (generating.exchange(true))
+        return jsonReply(r,
+                         {{"message", "Failed"},
+                          {"error", "Trend generation is already running. Check server logs for progress."}},
+                         409);
+      thread([days] {
+        try {
+          auto result = runTrendsGuarded(days);
+          logEvent("Trends updated for " + to_string(result.value("gymsProcessed", 0)) + " gyms");
+        } catch (const exception &e) {
+          logEvent(string("Trend generation failed: ") + e.what(), "error");
+        }
+      }).detach();
+      return jsonReply(
+          r,
+          okJson({{"message", "Trend generation started in background. Check server logs for progress."}}),
+          202);
+    }
+    if (op == "generate-stream" || op == "selected-stream") {
+      J body = q.body.empty() ? J::object() : J::parse(q.body);
+      int days = 90;
+      if (body.contains("lookback") && body["lookback"].is_number())
+        days = body["lookback"].get<int>();
+      string lookback = param(q, "lookback", "");
+      if (!lookback.empty() && regex_match(lookback, regex("[0-9]{1,4}")))
+        days = stoi(lookback);
       J ids = body.value("gymIds", J::array());
       if (days < 1 || days > 3660 ||
           (op == "selected-stream" && (!ids.is_array() || ids.empty())))
-        return jsonReply(
-            r,
-            {{"message", "Failed"}, {"error", "Invalid generation parameters"}},
-            400);
-      if (op == "generate") {
+        return jsonReply(r, {{"message", "Failed"}, {"error", "Invalid generation parameters"}}, 400);
+      return sseJob(r, [op, days, ids](function<void(J)> send) {
         if (generating.exchange(true))
-          return jsonReply(r,
-                           {{"message", "Failed"},
-                            {"error", "Trend generation already running"}},
-                           409);
-        thread([days] {
-          try {
-            runTrends(days, J::array());
-          } catch (...) {
-            alert("Trend generation");
-          }
-        }).detach();
-        jsonReply(
-            r,
-            success({{"message", "Trend generation started in background. "
-                                 "Check server logs for progress."}}),
-            202);
-      } else
-        stream(r, [days, ids] {
-          if (generating.exchange(true))
-            throw runtime_error("Busy");
-          return runTrends(days, ids);
-        });
-    } else if (op == "users")
-      users(q, r);
-    else if (op == "admin-health")
-      jsonReply(r, ok({{"authenticatedAs",
-                        q.remote_addr == "127.0.0.1" ? "loopback" : "token"},
-                       {"consoleHooked", false}}));
-    else if (op == "history")
-      jsonReply(
-          r, ok(readFile(env("SNAPSHOT_LOG_PATH", "logs/updated_stats.json"))));
-    else if (op == "reports")
-      jsonReply(r, reports());
-    else if (op == "report") {
-      string name = q.path.substr(q.path.rfind('/') + 1);
-      if (!regex_match(name, regex("[a-zA-Z0-9_.-]+[.]json")) ||
-          fs::is_symlink("reports/" + name) ||
-          !fs::is_regular_file("reports/" + name))
-        return jsonReply(r, {{"success", false}}, 404);
-      jsonReply(r, ok(readFile("reports/" + name)));
-    } else if (op == "metrics") {
-      lock_guard lock(logLock);
-      J data = J::object();
-      for (auto &[key, m] : metrics)
-        data[key] = {
-            {"calls", m[0]}, {"averageMs", m[1] / m[0]}, {"maxMs", m[2]}};
-      jsonReply(r, data);
-    } else if (op == "audit") {
-      auto body = q.body.empty() ? J::object() : J::parse(q.body);
-      stream(r, [body] { return audit(body.value("options", body)); });
-    } else if (op == "logs") {
-      r.set_chunked_content_provider(
-          "text/event-stream",
-          [last = uint64_t(0)](size_t offset, httplib::DataSink &sink) mutable {
-            string text = ": keep-alive\n\n";
-            {
-              lock_guard lock(logLock);
-              for (auto &e : events)
-                if (e.at("sequence").get<uint64_t>() > last) {
-                  text += "data: " + e.dump() + "\n\n";
-                  last = e.at("sequence");
-                }
-            }
-            if (offset)
-              this_thread::sleep_for(5s);
-            return sink.write(text.data(), text.size());
-          });
-    } else
-      stream(r, [op] {
-        return op == "latest-stream" ? latest(false)
-                                     : update(op == "enrich-stream");
+          throw runtime_error("Trend generation already running");
+        try {
+          auto total = query("SELECT count(*)::int FROM tracker_gym WHERE active=true");
+          send({{"type", "progress"}, {"phase", "processing"}, {"total", total.num(0, 0)},
+                {"current", 0}, {"percent", 0}});
+          auto result = runTrendsGuarded(days, ids);
+          send({{"type", "progress"}, {"phase", "processing"}, {"total", total.num(0, 0)},
+                {"current", total.num(0, 0)}, {"percent", 100}});
+          return J({{"success", true},
+                    {"gymsProcessed", result["gymsProcessed"]},
+                    {"errors", result["errors"]}});
+        } catch (...) {
+          generating = false;
+          throw;
+        }
       });
+    }
+    if (op == "admin-health")
+      return jsonReply(r, {{"success", true},
+                           {"data", {{"authenticatedAs", isLocalRequest(q) ? "loopback" : "token"},
+                                     {"consoleHooked", true}}}});
+    if (op == "metrics") {
+      J endpoints = J::object();
+      {
+        lock_guard lock(logLock);
+        for (auto &[key, m] : metrics)
+          endpoints[key] = {{"count", m[0]},
+                            {"avgMs", m[0] ? (double)m[1] / m[0] : 0.0},
+                            {"maxMs", m[2]}};
+      }
+      auto until = replayUntil.load();
+      return jsonReply(r, {{"requests", totalRequests.load()},
+                           {"errors", totalErrors.load()},
+                           {"uptimeSeconds", (long long)(time(nullptr) - startedAt)},
+                           {"endpoints", endpoints},
+                           {"replayCache", until ? J({{"until", until}}) : J(nullptr)}});
+    }
+    if (op == "history") {
+      J data = stateGet("updated_stats");
+      if (!data.is_array())
+        data = J::array();
+      return jsonReply(r, {{"success", true}, {"data", data}});
+    }
+    if (op == "reports")
+      return jsonReply(r, {{"success", true}, {"data", listAuditReports()}});
+    if (op == "report") {
+      string name = q.path.substr(q.path.rfind('/') + 1);
+      if (!regex_match(name, regex("[\\w\\-.]+")))
+        return jsonReply(r, {{"success", false}, {"error", "Invalid filename"}}, 400);
+      string report = getAuditReport(name);
+      if (report.empty())
+        return jsonReply(r, {{"success", false}, {"error", "Not found"}}, 404);
+      J prefix = J::object();
+      prefix["success"] = true;
+      string body = "{\"success\":true,\"data\":" + report + "}";
+      return rawReply(r, body, "application/json");
+    }
+    if (op == "logs")
+      return streamLogs(r);
+    if (op == "latest-stream") {
+      return sseJob(r, [](function<void(J)> send) {
+        send({{"type", "progress"}, {"phase", "fetching"}, {"percent", 100}});
+        J latest = J::parse(latestJson());
+        return J({{"success", true}, {"message", "Latest"}, {"data", latest["data"]}});
+      });
+    }
+    if (op == "audit") {
+      J body = q.body.empty() ? J::object() : J::parse(q.body).value("options", J::object());
+      return sseJob(r, [body](function<void(J)> send) {
+        send({{"type", "progress"}, {"phase", "running"}, {"percent", 5}});
+        J report = runAudit(body);
+        send({{"type", "progress"}, {"phase", "done"}, {"percent", 100}});
+        J data = J::object();
+        data["success"] = true;
+        data["generatedAt"] = report["generatedAt"];
+        data["mode"] = report["mode"];
+        data["summary"] = report["summary"];
+        data["proposals"] = std::move(report["proposals"]);
+        return data;
+      });
+    }
+    return jsonReply(r, {{"message", "Not found"}}, 404);
   } catch (const exception &e) {
-    logEvent(op + " failed");
+    tracker.failed = true;
+    logEvent(op + " failed: " + e.what(), "error");
     if (op == "snapshot")
-      return jsonReply(r, {{"message", "Snapshot unavailable"}}, 503);
+      return jsonReply(r, {{"error", "No snapshot"}}, 503);
     if (op == "replay")
-      return jsonReply(r, nullptr, 503);
-    jsonReply(r, {{"message", "Failed"}, {"error", "Operation failed"}}, 500);
+      return jsonReply(r, {{"message", "Replay unavailable"}}, 503);
+    return jsonReply(r, {{"message", "Failed"}, {"error", e.what()}}, 500);
   }
-  long long duration = chrono::duration_cast<chrono::milliseconds>(
-                           chrono::steady_clock::now() - start)
-                           .count();
-  lock_guard lock(logLock);
-  auto &m = metrics[op];
-  m[0]++;
-  m[1] += duration;
-  m[2] = max(m[2], duration);
 }
-void schedule(string name, chrono::seconds interval, function<void()> work) {
+
+void schedule(string name, chrono::seconds interval, function<void()> work,
+              chrono::seconds initial = 0s) {
   thread([=] {
+    if (initial.count() > 0)
+      this_thread::sleep_for(initial);
     for (;;) {
-      this_thread::sleep_for(interval);
       try {
         work();
-      } catch (...) {
+      } catch (const exception &e) {
+        logEvent(name + " failed: " + e.what(), "error");
         alert(name);
       }
+      this_thread::sleep_for(interval);
     }
   }).detach();
 }
+
 extern "C" uint8_t tracker_run(const uint8_t *data, size_t len) try {
   curl_global_init(CURL_GLOBAL_DEFAULT);
   xmlInitParser();
@@ -237,22 +266,18 @@ extern "C" uint8_t tracker_run(const uint8_t *data, size_t len) try {
       if (args.contains(name))
         args[name] = stoi(args.at(name).get<string>());
     J result;
-    if (cmd == "split-cockburn" || cmd == "reattribute-cockburn-history")
-      result = cockburn(cmd == "split-cockburn", args.value("apply", false));
-    else if (cmd == "purge")
-      result = purge(args.value("apply", false));
-    else if (cmd == "ensure-index")
-      result = ensureIndex(args.value("apply", false));
-    else if (cmd == "audit")
-      result = audit(args);
+    if (cmd == "purge" || cmd == "ensure-index") {
+      result = J({{"message", "Not applicable to PostgreSQL"}});
+    } else if (cmd == "audit")
+      result = runAudit(args);
     else if (cmd == "archive")
-      result = archive(args.value("retention-days",
-                                  stoi(env("ARCHIVE_RETENTION_DAYS", "90"))),
-                       args.value("apply", false));
+      result = archiveReadings(args.value("retention-days",
+                                          stoi(env("ARCHIVE_RETENTION_DAYS", "90"))),
+                               args.value("apply", false));
     else if (cmd == "generate")
-      result = generate(args.value("lookback", 90));
+      result = runTrendsGuarded(args.value("lookback", 90));
     else if (cmd == "scrape" || cmd == "enrich")
-      result = update(cmd == "enrich");
+      result = okJson(scrape(cmd == "enrich"));
     else if (cmd == "trigger")
       result = J::parse(request(required("SCHEDULER_URL")));
     else
@@ -260,13 +285,15 @@ extern "C" uint8_t tracker_run(const uint8_t *data, size_t len) try {
     cout << result.dump() << endl;
     return 0;
   }
-  // PID 1 in Docker must explicitly receive termination signals.
   sigset_t signals;
   sigemptyset(&signals);
   sigaddset(&signals, SIGTERM);
   sigaddset(&signals, SIGINT);
   pthread_sigmask(SIG_BLOCK, &signals, nullptr);
   httplib::Server server;
+  server.new_task_queue = [] { return new httplib::ThreadPool(32); };
+  server.set_tcp_nodelay(true);
+  server.set_keep_alive_max_count(100000);
   server.set_payload_max_length(1024 * 1024);
   server.set_pre_routing_handler([](const Req &q, Res &r) {
     string origin = q.get_header_value("Origin");
@@ -293,14 +320,41 @@ extern "C" uint8_t tracker_run(const uint8_t *data, size_t len) try {
   server.Patch(".*", handle);
   server.Delete(".*", handle);
   const map<string, function<void()>> jobs = {
-      {"Scrape", [] { update(false); }},
-      {"Enrichment", [] { update(true); }},
+      {"Scrape", [] { scrape(false); warmDataCaches(); logEvent("Snapshot committed"); }},
+      {"Enrichment", [] { scrape(true); warmDataCaches(); logEvent("Gym metadata refreshed"); }},
       {"Archive",
-       [] { archive(stoi(env("ARCHIVE_RETENTION_DAYS", "90")), true); }},
-      {"Replay", [] { replayCache.get(60, replay); }},
-      {"Counter", [] { counterCache.get(1800, counter); }}};
-  for (auto &[name, interval] : config.at("schedules").items())
-    schedule(name, chrono::seconds(interval.get<int>()), jobs.at(name));
+       [] {
+         auto r = archiveReadings(stoi(env("ARCHIVE_RETENTION_DAYS", "90")), true);
+         logEvent("Archive removed " + to_string(r.value("deleted", 0LL)) + " readings");
+       }},
+      {"Trends", [] { runTrendsGuarded(90); warmDataCaches(); logEvent("Trends updated"); }},
+      {"Replay", [] { replayJson(); }},
+      {"Counter", [] { counterJson(); }}};
+  auto schedules = config.value("schedules", J::object());
+  for (auto &[name, interval] : schedules.items()) {
+    auto it = jobs.find(name);
+    if (it == jobs.end())
+      continue;
+    if (name == "Scrape")
+      schedule(name, chrono::seconds(interval.get<int>()), it->second, 5s);
+    else
+      schedule(name, chrono::seconds(interval.get<int>()), it->second);
+  }
+  if (env("SCHEDULER_ENABLED", "1") != "0") {
+    thread([] {
+      try {
+        counterJson();
+      } catch (...) {
+      }
+    }).detach();
+    thread([] {
+      try {
+        warmDataCaches();
+        replayJson();
+      } catch (...) {
+      }
+    }).detach();
+  }
   if (!server.bind_to_port(env("HOST", "0.0.0.0"),
                            config.at("port").get<int>()))
     return 1;

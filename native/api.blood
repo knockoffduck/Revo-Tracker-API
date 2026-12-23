@@ -69,7 +69,6 @@ priv struct Batch {
 priv struct Reading {
     priv id: str = ""
     priv gym_id: str
-    priv gym_id_rel: str
     priv gym_name: str
     priv count: u64
     priv percentage: f64
@@ -105,7 +104,7 @@ priv fn readings(batch: Batch) -> Vec<Reading> {
         if counts.contains(name) { matched = true }
         let count = counts.get(name) ?? 0
         rows.push(Reading {
-            gym_id: gym.id.clone(), gym_id_rel: gym.id.clone(), gym_name: gym.display.clone(),
+            gym_id: gym.id.clone(), gym_name: gym.display.clone(),
             count: count, percentage: percentage(gym.area, count.to_f64()),
             ratio: ratio(gym.area, count.to_f64()), created: batch.created.clone()
         })
@@ -137,10 +136,16 @@ priv fn digits(n: u64) -> str {
     "$n"
 }
 
+@derive(std.Json)
+priv struct DayTrend {
+    priv dayOfWeek: u64
+    priv slots: Vec<Trend>
+}
+
 @export("rv_week")
 pub fn week(totals: [u64], mut out: [u8]) -> u64 {
     if totals.len() != 1344 { return 0 }
-    let days: Vec<Vec<Trend>> = []
+    let days: Vec<DayTrend> = []
     for day in 0..7 {
         let slots: Vec<Trend> = []
         for i in 0..96 {
@@ -152,7 +157,7 @@ pub fn week(totals: [u64], mut out: [u8]) -> u64 {
                 sampleCount: n
             })
         }
-        days.push(move slots)
+        days.push(DayTrend { dayOfWeek: day, slots: move slots })
     }
     write_result(std.json.encode(days), mut out)
 }

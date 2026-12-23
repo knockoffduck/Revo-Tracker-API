@@ -127,13 +127,6 @@ test "portal counter accepts numeric and string counts" {
 }
 
 @derive(std.Json)
-priv struct Insert {
-    priv method: str
-    priv url: str
-    priv body: Reading
-}
-
-@derive(std.Json)
 priv struct LogRow {
     priv name: str
     priv member_count: u64
@@ -143,7 +136,7 @@ priv struct LogRow {
 
 @derive(std.Json)
 priv struct Snapshot {
-    priv requests: Vec<Insert>
+    priv records: Vec<Reading>
     priv logged: Vec<LogRow>
 }
 
@@ -155,7 +148,7 @@ pub fn snapshot(input: [u8], entropy: [u8], mut out: [u8]) -> u64 {
     let rows = readings(batch)
     if rows.is_empty() || entropy.len() != rows.len() * 15 { return 0 }
     let alphabet = "abcdefghijklmnopqrstuvwxyz0123456789"
-    let result = Snapshot { requests: [], logged: [] }
+    let result = Snapshot { records: [], logged: [] }
     let offset: u64 = 0
     for row in rows {
         let id = ""
@@ -168,13 +161,10 @@ pub fn snapshot(input: [u8], entropy: [u8], mut out: [u8]) -> u64 {
             name: row.gym_name.clone(), member_count: row.count,
             member_ratio: row.ratio, percentage: row.percentage
         })
-        let body = Reading {
-            id: id, gym_id: row.gym_id.clone(), gym_id_rel: row.gym_id_rel.clone(),
+        result.records.push(Reading {
+            id: id, gym_id: row.gym_id.clone(),
             gym_name: row.gym_name.clone(), count: row.count, ratio: row.ratio,
             percentage: row.percentage, created: row.created.clone()
-        }
-        result.requests.push(Insert {
-            method: "POST", url: "/api/collections/Revo_Gym_Count/records", body: body
         })
     }
     write_result(std.json.encode(result), mut out)

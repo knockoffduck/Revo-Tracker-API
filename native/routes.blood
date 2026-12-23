@@ -3,41 +3,45 @@ namespace native
 // Return a stable operation name to the HTTP adapter. Unknown methods fail closed.
 priv fn operation(method: str, path: str) -> str {
     if method == "POST" {
-        return match path {
-            "/admin/gyms/trends/generate-stream" => "generate-stream"
-            "/admin/gyms/trends/generate-for-gyms-stream" => "selected-stream"
-            "/admin/scripts/audit" => "audit"
-            _ => ""
-        }
-    }
-    if method == "PATCH" || method == "DELETE" {
-        if path.starts_with("/admin/users/") { return "users" }
+        if path.starts_with("/admin/gyms/trends/generate-for-gyms-stream") { return "selected-stream" }
+        if path.starts_with("/admin/gyms/trends/generate-stream") { return "generate-stream" }
+        if path == "/admin/scripts/audit" { return "audit" }
         return ""
     }
+    if method == "PATCH" || method == "DELETE" { return "" }
     if method != "GET" { return "" }
-    match path {
-        "/" => "health"
-        "/gyms/counter-status" => "counter"
-        "/gyms/stats/latest" => "latest"
-        "/gyms/replay" => "replay"
-        "/gyms/snapshot" => "snapshot"
-        "/gyms/update" => "enrich"
-        "/gyms/stats/update" => "scrape"
-        "/gyms/trends/generate" => "generate"
-        "/gyms/trends" => "trends"
-        "/admin/health" => "admin-health"
-        "/admin/performance" => "metrics"
-        "/admin/users" => "users"
-        "/admin/logs/reports" => "reports"
-        "/admin/logs/scrape" => "history"
-        "/admin/logs/stream" => "logs"
-        "/admin/gyms/stats/latest-stream" => "latest-stream"
-        "/admin/gyms/update-stream" => "enrich-stream"
-        "/admin/gyms/stats/update-stream" => "scrape-stream"
-        p if p.starts_with("/gyms/trends/") => "gym-trends"
-        p if p.starts_with("/admin/logs/reports/") => "report"
-        _ => ""
+    if path == "/" { return "health" }
+    if path == "/snapshot" { return "snapshot" }
+    if path == "/gyms/snapshot" { return "snapshot" }
+    if path == "/gyms/counter-status" { return "counter" }
+    if path == "/gyms/replay" { return "replay" }
+    if path == "/gyms/stats/latest" { return "latest" }
+    if path == "/gyms/update" { return "enrich" }
+    if path == "/gyms/stats/update" { return "scrape" }
+    if path == "/gyms/trends/generate" { return "generate" }
+    if path == "/gyms/trends" { return "trends" }
+    if path == "/admin/health" { return "admin-health" }
+    if path == "/admin/performance" { return "metrics" }
+    if path == "/admin/logs/scrape" { return "history" }
+    if path == "/admin/logs/reports" { return "reports" }
+    if path == "/admin/logs/stream" { return "logs" }
+    if path == "/admin/gyms/stats/latest-stream" { return "latest-stream" }
+    if path == "/admin/gyms/update-stream" { return "enrich-stream" }
+    if path == "/admin/gyms/stats/update-stream" { return "scrape-stream" }
+    if path.starts_with("/admin/logs/reports/") { return "report" }
+    if path.starts_with("/gyms/trends/") { return "gym-trends" }
+    let rest = path
+    if rest.starts_with("/gyms/") {
+        let tail = rest[6..rest.len()]
+        if tail.len() > 0 {
+            let slash = tail.find("/") ?? tail.len()
+            if slash > 0 && slash + 1 < tail.len() {
+                let date = tail[slash + 1..tail.len()]
+                if (date.find("/") ?? date.len()) == date.len() && date.len() == 10 { return "day" }
+            }
+        }
     }
+    ""
 }
 
 @export("rv_route")
@@ -47,8 +51,11 @@ pub fn route(method: [u8], path: [u8], mut out: [u8]) -> u64 {
     write_result(operation(verb, uri), mut out)
 }
 
-test "generation takes priority over gym IDs" {
+test "generation and day routes stay distinct" {
     assert operation("GET", "/gyms/trends/generate") == "generate"
     assert operation("GET", "/gyms/trends/0123") == "gym-trends"
+    assert operation("GET", "/gyms/10245554/2026-12-23") == "day"
+    assert operation("GET", "/gyms/snapshot") == "snapshot"
+    assert operation("POST", "/admin/scripts/audit") == "audit"
     assert operation("DELETE", "/gyms/update") == ""
 }

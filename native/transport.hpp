@@ -1,20 +1,23 @@
 #pragma once
-#include "revo.h"
 #include <curl/curl.h>
 #include <filesystem>
 #include <fstream>
 #include <httplib.h>
 #include <iostream>
+#include <libpq-fe.h>
 #include <libxml/HTMLparser.h>
 #include <libxml/xpath.h>
-#include <mariadb/mysql.h>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <regex>
 #include <shared_mutex>
+#include <sstream>
+#include <vector>
 using namespace std;
 using J = nlohmann::json;
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
+
 string env(const char *k, string fallback = "") {
   auto v = getenv(k);
   return v ? v : fallback;
@@ -25,11 +28,6 @@ string required(const char *k) {
     throw runtime_error(string("Missing ") + k);
   return v;
 }
-const string gyms = "Revo_Gyms", counts = "Revo_Gym_Count",
-             cache = "gym_trend_cache";
-const string portal =
-    env("REVO_PORTAL",
-        "https://revocentral.revofitness.com.au/portal/club-counter.php");
 string stamp(time_t t = time(nullptr),
              const char *format = "%Y-%m-%d %H:%M:%S.000Z") {
   tm x{};
@@ -73,7 +71,6 @@ struct HttpError : runtime_error {
 };
 string request(string url, string method = "GET", const J &body = nullptr,
                string auth = "", bool app = false, bool proxy = false) {
-  // Keep connections per worker, resetting headers, credentials and callbacks.
   thread_local unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(
       curl_easy_init(), curl_easy_cleanup);
   auto h = handle.get();
@@ -102,6 +99,7 @@ string request(string url, string method = "GET", const J &body = nullptr,
   curl_easy_setopt(h, CURLOPT_USERAGENT,
                    app ? "RevoFitness/5.1" : "RevoTracker/1");
   curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
+  curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 5L);
   curl_easy_setopt(h, CURLOPT_TIMEOUT, 20L);
   curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, receive);
   curl_easy_setopt(h, CURLOPT_WRITEDATA, &text);
@@ -113,6 +111,9 @@ string request(string url, string method = "GET", const J &body = nullptr,
             .c_str());
     curl_easy_setopt(h, CURLOPT_PROXYUSERNAME, env("PROXY_USERNAME").c_str());
     curl_easy_setopt(h, CURLOPT_PROXYPASSWORD, env("PROXY_PASSWORD").c_str());
+    if (env("PROXY_INSECURE_TLS") == "1" ||
+        env("PROXY_INSECURE_TLS") == "true")
+      curl_easy_setopt(h, CURLOPT_SSL_VERIFYPEER, 0L);
   }
   if (!body.is_null())
     curl_easy_setopt(h, CURLOPT_POSTFIELDS, raw.c_str());
@@ -128,100 +129,162 @@ string request(string url, string method = "GET", const J &body = nullptr,
     throw HttpError(status);
   return text;
 }
-struct PB {
-  string base = required("POCKETBASE_URL") + "/api/collections/", token;
-  bool privileged;
-  explicit PB(bool admin = true) : privileged(admin) {}
-  void login() {
-    static mutex auth;
-    static string cached;
-    static time_t expires = 0;
-    lock_guard lock(auth);
-    if (token != cached && time(nullptr) < expires) {
-      token = cached;
-      return;
-    }
 
-    token =
-        J::parse(request(base + "_superusers/auth-with-password", "POST",
-                         {{"identity", required("POCKETBASE_ADMIN_EMAIL")},
-                          {"password", required("POCKETBASE_ADMIN_PASSWORD")}}))
-            .at("token");
-    if (token.empty())
-      throw runtime_error("Missing token");
-    cached = token;
-    expires = time(nullptr) + 3600;
-  }
-  J call(string path, string method = "GET", const J &body = nullptr) {
-    if (privileged && token.empty())
-      login();
-    string raw;
-    try {
-      raw = request(base + path, method, body, token);
-    } catch (HttpError &e) {
-      if (!privileged || (e.code != 401 && e.code != 403))
-        throw;
-      login();
-      raw = request(base + path, method, body, token);
-    }
-    return raw.empty() ? J(nullptr) : J::parse(raw);
-  }
-  J list(string collection, string filter = "", string fields = "",
-         string sort = "", int limit = 0) {
-    J rows = J::array();
-    int size = limit ? limit : 500;
-    string path = collection + "/records?perPage=" + to_string(size) +
-                  "&filter=" + escapeURL(filter) +
-                  "&fields=" + escapeURL(fields) + "&sort=" + escapeURL(sort);
-    for (int i = 1;; i++) {
-      auto page = call(path + "&page=" + to_string(i));
-      auto &items = page.at("items");
-      if (!items.is_array())
-        throw runtime_error("Invalid page");
-      rows.insert(rows.end(), items.begin(), items.end());
-      if (limit || i >= page.at("totalPages").get<int>())
-        break;
-    }
-    return rows;
-  }
-  void write(string collection, J obj, string id = "") {
-    call(collection + "/records" + (id.empty() ? "" : "/" + ident(id)),
-         id.empty() ? "POST" : "PATCH", obj);
-  }
-};
-J success(J data) { return {{"message", "Success"}, {"data", data}}; }
-J latest(bool snapshot) {
-  PB db(!snapshot);
-  auto head = db.list(counts, "", "created", "-created", 1);
-  if (head.empty())
-    throw runtime_error("No snapshot");
-  string ts = head.at(0).at("created");
-  epoch(ts);
-  auto rows = db.list(
-      counts, "created=" + J(ts).dump(),
-      snapshot ? "id,gym_id,gym_name,name,count,ratio,percentage,created" : "",
-      "-percentage");
-  if (!snapshot)
-    return success(rows);
-  auto locations = db.list(gyms, "active=true",
-                           "id,name,timezone,address,postcode,state,area_size,"
-                           "latitude,longitude,Squat_Racks");
-  if (rows.empty() || locations.empty())
-    throw runtime_error("Empty snapshot");
-  return {{"expiresAt", (time(nullptr) + 60) * 1000},
-          {"timestamp", ts},
-          {"records", rows},
-          {"gyms", locations}};
+// ---- PostgreSQL ------------------------------------------------------------
+string pgUrl() {
+  auto url = env("REVO_PG", env("DATABASE_URL"));
+  if (url.empty())
+    throw runtime_error("Missing REVO_PG or DATABASE_URL");
+  return url;
 }
-J trends(string id) {
-  PB db;
-  J data = J::object();
-  for (auto &r : db.list(cache, id.empty() ? "" : "gym_id='" + ident(id) + "'",
-                         "gym_id,day_of_week,trend_data")) {
-    data[r.at("gym_id").get<string>()].push_back(
-        {{"dayOfWeek", r.at("day_of_week")}, {"slots", r.at("trend_data")}});
+PGconn *pg() {
+  thread_local PGconn *conn = nullptr;
+  thread_local string current;
+  auto url = pgUrl();
+  if (conn && current != url) {
+    PQfinish(conn);
+    conn = nullptr;
   }
-  if (!id.empty() && !data.contains(id))
-    throw runtime_error("Missing trends");
-  return success(id.empty() ? data : data.at(id));
+  if (!conn) {
+    conn = PQconnectdb(url.c_str());
+    if (PQstatus(conn) != CONNECTION_OK) {
+      string error = PQerrorMessage(conn);
+      PQfinish(conn);
+      conn = nullptr;
+      throw runtime_error("PostgreSQL unavailable: " + error);
+    }
+    current = url;
+  } else if (PQstatus(conn) != CONNECTION_OK) {
+    PQreset(conn);
+    if (PQstatus(conn) != CONNECTION_OK) {
+      string error = PQerrorMessage(conn);
+      PQfinish(conn);
+      conn = nullptr;
+      throw runtime_error("PostgreSQL unavailable: " + error);
+    }
+  }
+  return conn;
+}
+struct PgResult {
+  PGresult *res;
+  explicit PgResult(PGresult *r) : res(r) {
+    if (!r) {
+      throw runtime_error(string("PostgreSQL: ") + PQerrorMessage(pg()));
+    }
+    auto state = PQresultStatus(r);
+    if (state != PGRES_TUPLES_OK && state != PGRES_COMMAND_OK) {
+      string error = PQresultErrorMessage(r);
+      PQclear(r);
+      res = nullptr;
+      throw runtime_error("PostgreSQL: " + error);
+    }
+  }
+  ~PgResult() {
+    if (res)
+      PQclear(res);
+  }
+  PgResult(const PgResult &) = delete;
+  PgResult &operator=(const PgResult &) = delete;
+  int rows() const { return PQntuples(res); }
+  int cols() const { return PQnfields(res); }
+  bool null(int r, int c) const { return PQgetisnull(res, r, c); }
+  string text(int r, int c) const {
+    return null(r, c) ? "" : string(PQgetvalue(res, r, c), PQgetlength(res, r, c));
+  }
+  long long num(int r, int c) const {
+    if (null(r, c))
+      return 0;
+    return stoll(text(r, c));
+  }
+  double dbl(int r, int c) const {
+    if (null(r, c))
+      return 0;
+    return stod(text(r, c));
+  }
+  bool boolean(int r, int c) const { return text(r, c) == "t"; }
+};
+PgResult query(const string &sql, const vector<optional<string>> &params = {}) {
+  vector<const char *> values;
+  vector<int> lengths, formats, binaries;
+  values.reserve(params.size());
+  for (auto &p : params) {
+    values.push_back(p.has_value() ? p->c_str() : nullptr);
+    lengths.push_back(0);
+    formats.push_back(0);
+    binaries.push_back(0);
+  }
+  return PgResult(PQexecParams(pg(), sql.c_str(), params.size(), nullptr,
+                               values.data(), lengths.data(), formats.data(), 0));
+}
+void exec(const string &sql, const vector<optional<string>> &params = {}) {
+  query(sql, params);
+}
+string jsonText(const J &value) { return value.dump(); }
+J okJson(const J &data) { return J({{"message", "Success"}, {"data", data}}); }
+
+J stateGet(const string &key) {
+  auto result = query("SELECT value FROM tracker_state WHERE key=$1", {key});
+  if (!result.rows() || result.null(0, 0))
+    return nullptr;
+  return J::parse(result.text(0, 0));
+}
+void stateSet(const string &key, const J &value) {
+  exec("INSERT INTO tracker_state(key,value,updated_at) VALUES($1,$2::jsonb,now()) "
+       "ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=now()",
+       {key, value.dump()});
+}
+
+mutex logLock;
+deque<J> events;
+uint64_t eventNumber = 0;
+using Metric = array<long long, 3>;
+map<string, Metric> metrics;
+atomic<long long> totalRequests{0}, totalErrors{0};
+time_t startedAt = time(nullptr);
+void logEvent(string message, string level = "info", string stage = "") {
+  lock_guard lock(logLock);
+  cerr << message << endl;
+  J entry = {{"sequence", ++eventNumber}, {"type", "log"},
+             {"level", level}, {"message", message}, {"timestamp", stamp()}};
+  if (!stage.empty())
+    entry["stage"] = stage;
+  events.push_back(entry);
+  if (events.size() > 200)
+    events.pop_front();
+}
+void alert(string job) {
+  logEvent(job + " failed", "error");
+  try {
+    if (!env("TELEGRAM_BOT_TOKEN").empty() && !env("TELEGRAM_USER_ID").empty())
+      request("https://api.telegram.org/bot" + required("TELEGRAM_BOT_TOKEN") +
+                  "/sendMessage",
+              "POST",
+              {{"chat_id", required("TELEGRAM_USER_ID")},
+               {"text", "Revo Tracker: " + job + " failed"}});
+  } catch (...) {
+    logEvent("Telegram notification failed", "warn");
+  }
+}
+void metricRecord(const string &key, long long ms, bool error) {
+  lock_guard lock(logLock);
+  auto &m = metrics[key];
+  m[0]++;
+  m[1] += ms;
+  m[2] = max(m[2], ms);
+  if (error)
+    totalErrors++;
+}
+J readFile(const string &path, J fallback = J::array()) {
+  ifstream file(path);
+  return file ? J::parse(file) : fallback;
+}
+void save(const string &path, const J &data) {
+  if (fs::path(path).has_parent_path())
+    fs::create_directories(fs::path(path).parent_path());
+  ofstream f(path + ".tmp");
+  f << data.dump();
+  f.close();
+  if (!f)
+    throw runtime_error("Write failed");
+  fs::rename(path + ".tmp", path);
 }
