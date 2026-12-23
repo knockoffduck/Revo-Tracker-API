@@ -240,8 +240,7 @@ void handle(const Req &q, Res &r) {
 void schedule(string name, chrono::seconds interval, function<void()> work,
               chrono::seconds initial = 0s) {
   thread([=] {
-    if (initial.count() > 0)
-      this_thread::sleep_for(initial);
+    this_thread::sleep_for(initial.count() > 0 ? initial : interval);
     for (;;) {
       try {
         work();
