@@ -15,7 +15,7 @@ docker compose up --build -d
 curl -fsS http://localhost:3001/
 ```
 
-The service reads `REVO_PG` (or `DATABASE_URL`), `SCRAPE_EMAIL`, `SCRAPE_PASSWORD` (or `SCRAPE_TOKEN`), `ADMIN_TOKEN`, `SCHEDULER_ENABLED`, `ARCHIVE_RETENTION_DAYS`, `DOMAIN_NAME`, `PROXY_PORT`, `PROXY_USERNAME`, `PROXY_PASSWORD`, `PROXY_INSECURE_TLS`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_USER_ID` and `CORS_ORIGINS`.
+The service reads `REVO_PG` (or `DATABASE_URL`), `SCRAPE_EMAIL`, `SCRAPE_PASSWORD` (or `SCRAPE_TOKEN`), `ADMIN_TOKEN`, `SCHEDULER_ENABLED`, `ARCHIVE_RETENTION_DAYS`, `DOMAIN_NAME`, `PROXY_PORT`, `PROXY_USERNAME`, `PROXY_PASSWORD`, `PROXY_INSECURE_TLS`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_USER_ID`, `ALERTS_MUTE` and `CORS_ORIGINS`. Scheduled job alerts are sent to Telegram on failure, suppressed for 10 minutes per job, and followed by a recovery notice when the job succeeds again. Set `ALERTS_MUTE` to comma-separated job names (`Scrape`, `Replay`, `Trends`, etc.) or `*` to silence Telegram delivery without stopping the logs.
 
 The schema lives in `migration/schema.sql` and is applied by the frontend Compose stack and by `migration/server.ts`; apply it before starting against an empty database.
 

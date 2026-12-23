@@ -24,7 +24,7 @@ The service keeps a 15-second in-memory cache of the serialised snapshot and lat
 
 Required: `REVO_PG` (or `DATABASE_URL`), `SCRAPE_EMAIL` and `SCRAPE_PASSWORD` (or `SCRAPE_TOKEN`).
 
-Optional: `ADMIN_TOKEN`, `ADMIN_ALLOW_LOOPBACK` (default `1`), `SCHEDULER_ENABLED=0`, `ARCHIVE_RETENTION_DAYS` (default 90), `HOST` (default `0.0.0.0`), `PORT` (default `3001`), `REVO_API`, `REVO_PORTAL`, `GYM_DIRECTORY`, `DOMAIN_NAME`, `PROXY_PORT`, `PROXY_USERNAME`, `PROXY_PASSWORD`, `PROXY_INSECURE_TLS`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_USER_ID`, `CORS_ORIGINS`.
+Optional: `ADMIN_TOKEN`, `ADMIN_ALLOW_LOOPBACK` (default `1`), `SCHEDULER_ENABLED=0`, `ARCHIVE_RETENTION_DAYS` (default 90), `HOST` (default `0.0.0.0`), `PORT` (default `3001`), `REVO_API`, `REVO_PORTAL`, `GYM_DIRECTORY`, `DOMAIN_NAME`, `PROXY_PORT`, `PROXY_USERNAME`, `PROXY_PASSWORD`, `PROXY_INSECURE_TLS`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_USER_ID`, `ALERTS_MUTE`, `CORS_ORIGINS`. Scheduled job failures send a Telegram alert with the error detail, repeat at most once per 10 minutes per job, and send a recovery notice when the job next succeeds. `ALERTS_MUTE` accepts comma-separated job names or `*` to keep logging without Telegram delivery.
 
 Admin routes accept `Authorization: Bearer <ADMIN_TOKEN>`, `X-Admin-Token`, `?token=` or an allowed loopback request when `ADMIN_ALLOW_LOOPBACK` is not `0`.
 

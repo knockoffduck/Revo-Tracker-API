@@ -244,9 +244,10 @@ void schedule(string name, chrono::seconds interval, function<void()> work,
     for (;;) {
       try {
         work();
+        resolveAlert(name);
       } catch (const exception &e) {
         logEvent(name + " failed: " + e.what(), "error");
-        alert(name);
+        alert(name, e.what());
       }
       this_thread::sleep_for(interval);
     }

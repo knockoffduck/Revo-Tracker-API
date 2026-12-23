@@ -1,4 +1,5 @@
 #pragma once
+#include <cctype>
 #include <curl/curl.h>
 #include <filesystem>
 #include <fstream>
@@ -252,18 +253,158 @@ void logEvent(string message, string level = "info", string stage = "") {
   if (events.size() > 200)
     events.pop_front();
 }
-void alert(string job) {
-  logEvent(job + " failed", "error");
-  try {
-    if (!env("TELEGRAM_BOT_TOKEN").empty() && !env("TELEGRAM_USER_ID").empty())
-      request("https://api.telegram.org/bot" + required("TELEGRAM_BOT_TOKEN") +
-                  "/sendMessage",
-              "POST",
-              {{"chat_id", required("TELEGRAM_USER_ID")},
-               {"text", "Revo Tracker: " + job + " failed"}});
-  } catch (...) {
-    logEvent("Telegram notification failed", "warn");
+constexpr long long ALERT_COOLDOWN_SECONDS = 600;
+struct AlertRecord {
+  string title;
+  long long occurrences = 0;
+  time_t firstAt = 0;
+  time_t lastSentAt = 0;
+};
+mutex alertLock;
+map<string, AlertRecord> alertStates;
+
+string alertLower(string value) {
+  transform(value.begin(), value.end(), value.begin(),
+            [](unsigned char c) { return static_cast<char>(tolower(c)); });
+  return value;
+}
+string alertTrim(string value) {
+  size_t start = value.find_first_not_of(" \t\r\n");
+  if (start == string::npos)
+    return "";
+  size_t end = value.find_last_not_of(" \t\r\n");
+  return value.substr(start, end - start + 1);
+}
+string truncateAlert(const string &text, size_t max) {
+  if (text.size() <= max)
+    return text;
+  return text.substr(0, max - 3) + "...";
+}
+string formatAlertDuration(time_t seconds) {
+  if (seconds < 60)
+    return to_string(seconds) + "s";
+  long long minutes = seconds / 60;
+  if (minutes < 60)
+    return to_string(minutes) + "m";
+  long long hours = minutes / 60;
+  long long remMinutes = minutes % 60;
+  if (hours < 24)
+    return to_string(hours) + "h " + to_string(remMinutes) + "m";
+  long long days = hours / 24;
+  return to_string(days) + "d " + to_string(hours % 24) + "h";
+}
+bool alertMuted(const string &key) {
+  istringstream list(env("ALERTS_MUTE"));
+  string item;
+  while (getline(list, item, ',')) {
+    item = alertLower(alertTrim(item));
+    if (item == "*" || item == key)
+      return true;
   }
+  return false;
+}
+bool sendTelegramMessage(const string &message) {
+  string token = env("TELEGRAM_BOT_TOKEN");
+  string userId = env("TELEGRAM_USER_ID");
+  if (token.empty() || userId.empty()) {
+    logEvent("Telegram notification skipped: credentials not configured", "warn");
+    return false;
+  }
+  try {
+    request("https://api.telegram.org/bot" + token + "/sendMessage", "POST",
+            {{"chat_id", userId}, {"text", message}});
+    return true;
+  } catch (const exception &e) {
+    logEvent("Telegram notification failed: " + string(e.what()), "warn");
+    return false;
+  }
+}
+void alert(const string &job, const string &detail = "") {
+  string key = alertLower(job);
+  time_t now = time(nullptr);
+  bool muted = alertMuted(key);
+  bool suppressed = false;
+  long long occurrences = 0;
+  time_t firstAt = 0;
+  time_t previousLastSent = 0;
+  string message;
+  {
+    lock_guard lock(alertLock);
+    auto &state = alertStates[key];
+    if (state.occurrences == 0) {
+      state.title = job;
+      state.firstAt = now;
+    }
+    state.occurrences++;
+    occurrences = state.occurrences;
+    firstAt = state.firstAt;
+    if (!muted) {
+      if (state.lastSentAt != 0 &&
+          now - state.lastSentAt < ALERT_COOLDOWN_SECONDS) {
+        suppressed = true;
+      } else {
+        previousLastSent = state.lastSentAt;
+        state.lastSentAt = now;
+        message = "Revo Tracker: " + job + " failed";
+        if (!detail.empty())
+          message += "\n" + truncateAlert(detail, 300);
+        if (occurrences > 1)
+          message += "\nOccurrences: " + to_string(occurrences) + " since " +
+                     stamp(firstAt);
+        message += "\nTime: " + stamp(now);
+      }
+    }
+  }
+  if (muted) {
+    logEvent("Alert " + key + " muted by ALERTS_MUTE (" +
+                 to_string(occurrences) + " occurrences)",
+             "warn");
+    return;
+  }
+  if (suppressed) {
+    logEvent("Alert " + key + " suppressed (" + to_string(occurrences) +
+                 " occurrences, cooldown " + to_string(ALERT_COOLDOWN_SECONDS) +
+                 "s)",
+             "warn");
+    return;
+  }
+  if (!sendTelegramMessage(message)) {
+    lock_guard lock(alertLock);
+    auto it = alertStates.find(key);
+    if (it != alertStates.end() && it->second.lastSentAt == now)
+      it->second.lastSentAt = previousLastSent;
+  }
+}
+void resolveAlert(const string &job) {
+  string key = alertLower(job);
+  string title;
+  long long occurrences = 0;
+  time_t firstAt = 0;
+  bool muted = alertMuted(key);
+  {
+    lock_guard lock(alertLock);
+    auto it = alertStates.find(key);
+    if (it == alertStates.end())
+      return;
+    title = it->second.title;
+    occurrences = it->second.occurrences;
+    firstAt = it->second.firstAt;
+    alertStates.erase(it);
+  }
+  time_t now = time(nullptr);
+  string duration = formatAlertDuration(now > firstAt ? now - firstAt : 0);
+  logEvent("Alert " + key + " resolved after " + duration + " (" +
+               to_string(occurrences) + " failed attempts)",
+           "info");
+  if (muted) {
+    logEvent("Alert " + key + " recovery muted by ALERTS_MUTE", "warn");
+    return;
+  }
+  string message = "Revo Tracker: " + title + " recovered after " + duration +
+                   " (" + to_string(occurrences) +
+                   (occurrences == 1 ? " failed attempt)" : " failed attempts)") +
+                   "\nTime: " + stamp(now);
+  sendTelegramMessage(message);
 }
 void metricRecord(const string &key, long long ms, bool error) {
   lock_guard lock(logLock);
