@@ -138,33 +138,40 @@ string pgUrl() {
     throw runtime_error("Missing REVO_PG or DATABASE_URL");
   return url;
 }
+struct PgConn {
+  PGconn *conn = nullptr;
+  string current;
+  ~PgConn() {
+    if (conn)
+      PQfinish(conn);
+  }
+};
 PGconn *pg() {
-  thread_local PGconn *conn = nullptr;
-  thread_local string current;
+  thread_local PgConn state;
   auto url = pgUrl();
-  if (conn && current != url) {
-    PQfinish(conn);
-    conn = nullptr;
+  if (state.conn && state.current != url) {
+    PQfinish(state.conn);
+    state.conn = nullptr;
   }
-  if (!conn) {
-    conn = PQconnectdb(url.c_str());
-    if (PQstatus(conn) != CONNECTION_OK) {
-      string error = PQerrorMessage(conn);
-      PQfinish(conn);
-      conn = nullptr;
+  if (!state.conn) {
+    state.conn = PQconnectdb(url.c_str());
+    if (PQstatus(state.conn) != CONNECTION_OK) {
+      string error = PQerrorMessage(state.conn);
+      PQfinish(state.conn);
+      state.conn = nullptr;
       throw runtime_error("PostgreSQL unavailable: " + error);
     }
-    current = url;
-  } else if (PQstatus(conn) != CONNECTION_OK) {
-    PQreset(conn);
-    if (PQstatus(conn) != CONNECTION_OK) {
-      string error = PQerrorMessage(conn);
-      PQfinish(conn);
-      conn = nullptr;
+    state.current = url;
+  } else if (PQstatus(state.conn) != CONNECTION_OK) {
+    PQreset(state.conn);
+    if (PQstatus(state.conn) != CONNECTION_OK) {
+      string error = PQerrorMessage(state.conn);
+      PQfinish(state.conn);
+      state.conn = nullptr;
       throw runtime_error("PostgreSQL unavailable: " + error);
     }
   }
-  return conn;
+  return state.conn;
 }
 struct PgResult {
   PGresult *res;
