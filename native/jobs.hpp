@@ -41,7 +41,11 @@ struct CachedString {
     expires = 0;
   }
 };
-CachedString snapshotCache, latestCache, replayCache, trendCache, counterCache;
+CachedString replayCache, trendCache, counterCache;
+mutex snapshotLock;
+string snapshotCaptured;
+string snapshotText;
+string latestText;
 atomic<long long> replayUntil{0};
 mutex trendByIdLock;
 map<string, pair<time_t, string>> trendByIdCache;
@@ -49,8 +53,12 @@ mutex dayLock;
 map<string, pair<time_t, string>> dayCache;
 
 void clearDataCaches() {
-  snapshotCache.clear();
-  latestCache.clear();
+  {
+    lock_guard lock(snapshotLock);
+    snapshotCaptured.clear();
+    snapshotText.clear();
+    latestText.clear();
+  }
   replayCache.clear();
   trendCache.clear();
   {
@@ -63,13 +71,27 @@ void clearDataCaches() {
   }
 }
 
-string prepareSnapshotJson() {
+string buildLatestJson(const string &snapshot) {
+  J payload = J::parse(snapshot);
+  J records = payload.value("records", J::array());
+  stable_sort(records.begin(), records.end(), [](const J &a, const J &b) {
+    double av = a.contains("percentage") && a["percentage"].is_number()
+                    ? a["percentage"].get<double>()
+                    : 0;
+    double bv = b.contains("percentage") && b["percentage"].is_number()
+                    ? b["percentage"].get<double>()
+                    : 0;
+    return av > bv;
+  });
+  return okJson(records).dump();
+}
+pair<string, string> loadSnapshotBundle(const string &captured) {
   auto latest = query(
-      "SELECT captured, payload FROM tracker_snapshot ORDER BY captured DESC LIMIT 1");
+      "SELECT payload FROM tracker_snapshot WHERE captured=$1::timestamptz",
+      {captured});
   if (!latest.rows())
     throw runtime_error("Awaiting first import");
-  string captured = latest.text(0, 0);
-  J payload = J::parse(latest.text(0, 1));
+  J payload = J::parse(latest.text(0, 0));
   string timestamp = payload.value("timestamp", captured);
   J gyms = payload.value("gyms", J::array());
   auto hoursRows = query(
@@ -98,27 +120,29 @@ string prepareSnapshotJson() {
   }
   payload["timestamp"] = timestamp;
   payload["hours"] = hours;
-  return payload.dump();
+  string snapshot = payload.dump();
+  return {snapshot, buildLatestJson(snapshot)};
 }
-string snapshotJson() {
-  return snapshotCache.get(15, prepareSnapshotJson);
+// Snapshot rows are immutable per captured timestamp. Key both payloads off the
+// latest captured value so the 27-hour query runs once per scrape, not every 15s,
+// while still detecting writes from another process.
+string cachedSnapshot(bool latest) {
+  auto rows = query(
+      "SELECT captured FROM tracker_snapshot ORDER BY captured DESC LIMIT 1");
+  if (!rows.rows())
+    throw runtime_error("Awaiting first import");
+  string captured = rows.text(0, 0);
+  lock_guard lock(snapshotLock);
+  if (snapshotCaptured != captured || snapshotText.empty()) {
+    auto [snapshot, latestJson] = loadSnapshotBundle(captured);
+    snapshotText = move(snapshot);
+    latestText = move(latestJson);
+    snapshotCaptured = captured;
+  }
+  return latest ? latestText : snapshotText;
 }
-string latestJson() {
-  return latestCache.get(15, [] {
-    J payload = J::parse(prepareSnapshotJson());
-    J records = payload.value("records", J::array());
-    stable_sort(records.begin(), records.end(), [](const J &a, const J &b) {
-      double av = a.contains("percentage") && a["percentage"].is_number()
-                      ? a["percentage"].get<double>()
-                      : 0;
-      double bv = b.contains("percentage") && b["percentage"].is_number()
-                      ? b["percentage"].get<double>()
-                      : 0;
-      return av > bv;
-    });
-    return okJson(records).dump();
-  });
-}
+string snapshotJson() { return cachedSnapshot(false); }
+string latestJson() { return cachedSnapshot(true); }
 string replayJson() {
   return replayCache.get(60, [] {
     time_t until = (time(nullptr) - 120) / 1800 * 1800;
