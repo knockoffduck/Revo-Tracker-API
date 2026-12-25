@@ -41,12 +41,36 @@ struct CachedString {
     expires = 0;
   }
 };
-CachedString replayCache, trendCache, counterCache;
+CachedString replayCache, counterCache;
 mutex snapshotLock;
 string snapshotCaptured;
 string snapshotText;
 string latestText;
 atomic<long long> replayUntil{0};
+struct TrendsAllCache {
+  mutex m;
+  string version, value;
+  string get() {
+    auto latest = query(
+        "SELECT COALESCE(max(updated)::text,'') FROM tracker_trends");
+    string current = latest.rows() ? latest.text(0, 0) : "";
+    lock_guard lock(m);
+    if (!value.empty() && current == version)
+      return value;
+    auto rows = query("SELECT gym_id,payload FROM tracker_trends");
+    J data = J::object();
+    for (int i = 0; i < rows.rows(); i++)
+      data[rows.text(i, 0)] = J::parse(rows.text(i, 1));
+    version = current;
+    value = okJson(data).dump();
+    return value;
+  }
+  void clear() {
+    lock_guard lock(m);
+    version.clear();
+    value.clear();
+  }
+} trendsAllCache;
 mutex trendByIdLock;
 map<string, pair<time_t, string>> trendByIdCache;
 mutex dayLock;
@@ -60,15 +84,16 @@ void clearDataCaches() {
     latestText.clear();
   }
   replayCache.clear();
-  trendCache.clear();
-  {
-    lock_guard lock(trendByIdLock);
-    trendByIdCache.clear();
-  }
   {
     lock_guard lock(dayLock);
     dayCache.clear();
   }
+}
+
+void clearTrendCaches() {
+  trendsAllCache.clear();
+  lock_guard lock(trendByIdLock);
+  trendByIdCache.clear();
 }
 
 string buildLatestJson(const string &snapshot) {
@@ -170,13 +195,7 @@ string replayJson() {
 }
 
 string trendsAllJson() {
-  return trendCache.get(60, [] {
-    auto rows = query("SELECT gym_id,payload FROM tracker_trends");
-    J data = J::object();
-    for (int i = 0; i < rows.rows(); i++)
-      data[rows.text(i, 0)] = J::parse(rows.text(i, 1));
-    return okJson(data).dump();
-  });
+  return trendsAllCache.get();
 }
 string gymTrendJson(const string &id) {
   {
@@ -346,6 +365,7 @@ J generateTrends(int days, J selected = J::array()) {
     tx.commit();
   }
   clearDataCaches();
+  clearTrendCaches();
   return {{"gymsProcessed", gyms.size()}, {"errors", J::array()}};
 }
 
