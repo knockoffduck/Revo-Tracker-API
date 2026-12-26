@@ -76,6 +76,29 @@ struct CachedString {
     refreshing = false;
   }
 };
+// Unlike the upstream-check cache above, version checks must be available
+// synchronously so a new snapshot or trend generation is picked up as soon as
+// it is committed. A one-second TTL removes the per-request database round
+// trip while still detecting writes from other processes promptly.
+struct TimedString {
+  mutex m;
+  string value;
+  time_t expires = 0;
+  string get(int ttl, const function<string()> &load) {
+    lock_guard lock(m);
+    auto now = time(nullptr);
+    if (expires <= now) {
+      value = load();
+      expires = now + ttl;
+    }
+    return value;
+  }
+  void clear() {
+    lock_guard lock(m);
+    value.clear();
+    expires = 0;
+  }
+};
 struct CachedBody {
   mutex m;
   shared_ptr<const EncodedBody> value;
@@ -101,6 +124,8 @@ struct CachedJson {
 };
 CachedString counterCache;
 CachedBody replayCache;
+TimedString snapshotVersionCache;
+TimedString trendVersionCache;
 mutex snapshotLock;
 string snapshotCaptured;
 shared_ptr<const EncodedBody> snapshotText;
@@ -111,9 +136,11 @@ struct TrendsAllCache {
   string version;
   shared_ptr<const EncodedBody> value;
   shared_ptr<const EncodedBody> get() {
-    auto latest = query(
-        "SELECT COALESCE(max(updated)::text,'') FROM tracker_trends");
-    string current = latest.rows() ? latest.text(0, 0) : "";
+    string current = trendVersionCache.get(1, [] {
+      auto latest = query(
+          "SELECT COALESCE(max(updated)::text,'') FROM tracker_trends");
+      return latest.rows() ? latest.text(0, 0) : string();
+    });
     lock_guard lock(m);
     if (value && current == version)
       return value;
@@ -146,6 +173,7 @@ set<string> trendCacheGyms;
 mutex trendGenerationLock;
 
 void clearDataCaches() {
+  snapshotVersionCache.clear();
   {
     lock_guard lock(snapshotLock);
     snapshotCaptured.clear();
@@ -160,6 +188,7 @@ void clearDataCaches() {
 }
 
 void clearTrendCaches() {
+  trendVersionCache.clear();
   trendsAllCache.clear();
   lock_guard lock(trendByIdLock);
   trendByIdCache.clear();
@@ -221,11 +250,13 @@ pair<string, string> loadSnapshotBundle(const string &captured) {
 // latest captured value so the 27-hour query runs once per scrape, not every 15s,
 // while still detecting writes from another process.
 shared_ptr<const EncodedBody> cachedSnapshot(bool latest) {
-  auto rows = query(
-      "SELECT captured FROM tracker_snapshot ORDER BY captured DESC LIMIT 1");
-  if (!rows.rows())
-    throw runtime_error("Awaiting first import");
-  string captured = rows.text(0, 0);
+  string captured = snapshotVersionCache.get(1, [] {
+    auto rows = query(
+        "SELECT captured FROM tracker_snapshot ORDER BY captured DESC LIMIT 1");
+    if (!rows.rows())
+      throw runtime_error("Awaiting first import");
+    return rows.text(0, 0);
+  });
   lock_guard lock(snapshotLock);
   if (snapshotCaptured != captured || !snapshotText) {
     auto [snapshot, latestJson] = loadSnapshotBundle(captured);
