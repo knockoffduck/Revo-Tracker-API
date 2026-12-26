@@ -1,6 +1,7 @@
 #pragma once
 #include "scraper.hpp"
 #include <atomic>
+#include <condition_variable>
 #include <climits>
 #include <unicode/timezone.h>
 
@@ -163,6 +164,95 @@ struct CachedJson {
   int status = 200;
   shared_ptr<const EncodedBody> body;
 };
+// Per-key stale-while-revalidate JSON cache. Concurrent misses for a popular
+// gym/date wait on one builder instead of each hitting PostgreSQL and parsing
+// the same 30 KB trends payload. Once a value exists, refresh happens in the
+// background and old bodies keep serving until it lands.
+struct KeyedJsonCache {
+  struct Entry {
+    mutex m;
+    condition_variable cv;
+    bool hasValue = false;
+    bool building = false;
+    time_t expires = 0;
+    CachedJson value;
+  };
+  mutex lock;
+  map<string, shared_ptr<Entry>> entries;
+  size_t limit;
+  explicit KeyedJsonCache(size_t limit) : limit(limit) {}
+  CachedJson get(const string &key, int ttl,
+                 const function<CachedJson()> &build) {
+    shared_ptr<Entry> entry;
+    {
+      lock_guard guard(lock);
+      auto it = entries.find(key);
+      if (it == entries.end()) {
+        if (entries.size() >= limit)
+          entries.clear();
+        entry = make_shared<Entry>();
+        entries[key] = entry;
+      } else {
+        entry = it->second;
+      }
+    }
+    for (;;) {
+      unique_lock guard(entry->m);
+      auto now = time(nullptr);
+      if (entry->hasValue) {
+        if (entry->expires > now || entry->building)
+          return entry->value;
+        CachedJson stale = entry->value;
+        entry->building = true;
+        guard.unlock();
+        thread([entry, ttl, build] {
+          try {
+            CachedJson next = build();
+            lock_guard lock(entry->m);
+            entry->value = move(next);
+            entry->expires = time(nullptr) + ttl;
+            entry->hasValue = true;
+            entry->building = false;
+            entry->cv.notify_all();
+          } catch (...) {
+            lock_guard lock(entry->m);
+            entry->expires = time(nullptr) + 60;
+            entry->building = false;
+            entry->cv.notify_all();
+          }
+        }).detach();
+        return stale;
+      }
+      if (entry->building) {
+        entry->cv.wait(guard, [&] {
+          return entry->hasValue || !entry->building;
+        });
+        continue;
+      }
+      entry->building = true;
+      guard.unlock();
+      try {
+        CachedJson next = build();
+        lock_guard lock(entry->m);
+        entry->value = move(next);
+        entry->expires = time(nullptr) + ttl;
+        entry->hasValue = true;
+        entry->building = false;
+        entry->cv.notify_all();
+        return entry->value;
+      } catch (...) {
+        lock_guard lock(entry->m);
+        entry->building = false;
+        entry->cv.notify_all();
+        throw;
+      }
+    }
+  }
+  void clear() {
+    lock_guard guard(lock);
+    entries.clear();
+  }
+};
 CachedString counterCache;
 CachedBody replayCache;
 TimedString snapshotVersionCache;
@@ -239,8 +329,7 @@ struct TrendsAllCache {
 } trendsAllCache;
 mutex trendByIdLock;
 map<string, pair<time_t, CachedJson>> trendByIdCache;
-mutex dayLock;
-map<string, pair<time_t, CachedJson>> dayCache;
+KeyedJsonCache dayCache(5000);
 // Per-UTC-day trend aggregates (sum of members, sample count) keyed by slot
 // index. Complete UTC days are reused by later trend runs; yesterday and the
 // boundary days are always queried fresh. Set REBUILD_TRENDS=1 after historical
@@ -260,10 +349,7 @@ void clearDataCaches() {
     latestText.reset();
   }
   replayCache.invalidate();
-  {
-    lock_guard lock(dayLock);
-    dayCache.clear();
-  }
+  dayCache.clear();
 }
 
 void clearTrendCaches() {
@@ -406,63 +492,51 @@ CachedJson gymTrendJson(const string &id) {
 }
 CachedJson dayJson(const string &id, const string &date) {
   string key = id + "/" + date;
-  {
-    lock_guard lock(dayLock);
-    auto it = dayCache.find(key);
-    if (it != dayCache.end() && it->second.first > time(nullptr))
-      return it->second.second;
-  }
-  static const regex dateRe(R"(^\d{4}-\d\d-\d\d$)");
-  bool validDate = regex_match(date, dateRe) && date.compare(0, 5, "0000-") != 0;
-  if (validDate) {
-    tm t{};
-    if (!strptime(date.c_str(), "%Y-%m-%d", &t)) validDate = false;
-    time_t stampValue = timegm(&t);
-    tm check{};
-    gmtime_r(&stampValue, &check);
-    char formatted[16];
-    snprintf(formatted, sizeof formatted, "%04d-%02d-%02d",
-             check.tm_year + 1900, check.tm_mon + 1, check.tm_mday);
-    if (date != formatted) validDate = false;
-  }
-  if (!validDate) {
-    auto rows = query("SELECT 1 FROM tracker_gym WHERE id=$1", {id});
-    if (!rows.rows())
-      return {404, make_shared<EncodedBody>(
-                       J({{"message", "Not found"}}).dump())};
-    return {400, make_shared<EncodedBody>(
-                     J({{"error", "Invalid date"}}).dump())};
-  }
-  auto gym = query("SELECT timezone FROM tracker_gym WHERE id=$1", {id});
-  if (!gym.rows())
-    return {404, make_shared<EncodedBody>(
-                     J({{"message", "Not found"}}).dump())};
-  string zone = gym.text(0, 0);
-  auto rows = query(
-      "SELECT to_char(captured AT TIME ZONE $1,'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') "
-      "AS created, members AS count FROM tracker_reading"
-      " WHERE gym_id=$2 AND captured >= ($3::date::timestamp AT TIME ZONE $1)"
-      " AND captured < (($3::date + 1)::timestamp AT TIME ZONE $1)"
-      " ORDER BY captured",
-      {zone, id, date});
-  auto trend = query("SELECT payload FROM tracker_trends WHERE gym_id=$1", {id});
-  J list = J::array();
-  for (int i = 0; i < rows.rows(); i++)
-    list.push_back({{"created", rows.text(i, 0)}, {"count", rows.num(i, 1)}});
-  J payload = trend.rows() && !trend.null(0, 0)
-                  ? J::parse(trend.text(0, 0))
-                  : J::array();
-  CachedJson result{200, make_shared<EncodedBody>(
-                             J({{"rows", list}, {"trends", payload}}).dump())};
-  {
-    lock_guard lock(dayLock);
-    if (dayCache.size() > 5000)
-      dayCache.clear();
-    dayCache[key] = {time(nullptr) + 60, result};
-  }
-  return result;
+  return dayCache.get(key, 60, [id, date] {
+    static const regex dateRe(R"(^\d{4}-\d\d-\d\d$)");
+    bool validDate = regex_match(date, dateRe) && date.compare(0, 5, "0000-") != 0;
+    if (validDate) {
+      tm t{};
+      if (!strptime(date.c_str(), "%Y-%m-%d", &t)) validDate = false;
+      time_t stampValue = timegm(&t);
+      tm check{};
+      gmtime_r(&stampValue, &check);
+      char formatted[16];
+      snprintf(formatted, sizeof formatted, "%04d-%02d-%02d",
+               check.tm_year + 1900, check.tm_mon + 1, check.tm_mday);
+      if (date != formatted) validDate = false;
+    }
+    if (!validDate) {
+      auto rows = query("SELECT 1 FROM tracker_gym WHERE id=$1", {id});
+      if (!rows.rows())
+        return CachedJson{404, make_shared<EncodedBody>(
+                                   J({{"message", "Not found"}}).dump())};
+      return CachedJson{400, make_shared<EncodedBody>(
+                                 J({{"error", "Invalid date"}}).dump())};
+    }
+    auto gym = query("SELECT timezone FROM tracker_gym WHERE id=$1", {id});
+    if (!gym.rows())
+      return CachedJson{404, make_shared<EncodedBody>(
+                                 J({{"message", "Not found"}}).dump())};
+    string zone = gym.text(0, 0);
+    auto rows = query(
+        "SELECT to_char(captured AT TIME ZONE $1,'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') "
+        "AS created, members AS count FROM tracker_reading"
+        " WHERE gym_id=$2 AND captured >= ($3::date::timestamp AT TIME ZONE $1)"
+        " AND captured < (($3::date + 1)::timestamp AT TIME ZONE $1)"
+        " ORDER BY captured",
+        {zone, id, date});
+    auto trend = query("SELECT payload FROM tracker_trends WHERE gym_id=$1", {id});
+    J list = J::array();
+    for (int i = 0; i < rows.rows(); i++)
+      list.push_back({{"created", rows.text(i, 0)}, {"count", rows.num(i, 1)}});
+    J payload = trend.rows() && !trend.null(0, 0)
+                    ? J::parse(trend.text(0, 0))
+                    : J::array();
+    return CachedJson{200, make_shared<EncodedBody>(
+                               J({{"rows", list}, {"trends", payload}}).dump())};
+  });
 }
-
 J checkCounter() {
   bool reachable = false;
   try {
