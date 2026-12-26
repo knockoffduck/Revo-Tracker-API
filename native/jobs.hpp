@@ -99,23 +99,64 @@ struct TimedString {
     expires = 0;
   }
 };
+// Stale-while-revalidate cache for derived bodies. Once a value exists, a
+// refresh never blocks request threads; concurrent callers get the previous
+// body while one worker rebuilds it.
 struct CachedBody {
   mutex m;
   shared_ptr<const EncodedBody> value;
   time_t expires = 0;
+  bool refreshing = false;
+  uint64_t generation = 0;
   shared_ptr<const EncodedBody> get(int ttl, const function<string()> &load) {
-    lock_guard lock(m);
-    auto now = time(nullptr);
-    if (!value || expires <= now) {
-      value = make_shared<EncodedBody>(load());
-      expires = now + ttl;
+    bool refresh = false;
+    uint64_t gen = 0;
+    shared_ptr<const EncodedBody> current;
+    {
+      lock_guard lock(m);
+      if (!value) {
+        value = make_shared<EncodedBody>(load());
+        expires = time(nullptr) + ttl;
+        return value;
+      }
+      current = value;
+      if (expires <= time(nullptr) && !refreshing) {
+        refreshing = true;
+        refresh = true;
+        gen = generation;
+      }
     }
-    return value;
+    if (refresh) {
+      thread([this, ttl, load, gen] {
+        try {
+          auto next = make_shared<EncodedBody>(load());
+          lock_guard lock(m);
+          if (gen != generation)
+            return;
+          value = move(next);
+          expires = time(nullptr) + ttl;
+          refreshing = false;
+        } catch (...) {
+          lock_guard lock(m);
+          if (gen == generation) {
+            expires = time(nullptr) + 60;
+            refreshing = false;
+          }
+        }
+      }).detach();
+    }
+    return current;
+  }
+  void invalidate() {
+    lock_guard lock(m);
+    expires = 0;
   }
   void clear() {
     lock_guard lock(m);
+    generation++;
     value.reset();
     expires = 0;
+    refreshing = false;
   }
 };
 struct CachedJson {
@@ -135,27 +176,65 @@ struct TrendsAllCache {
   mutex m;
   string version;
   shared_ptr<const EncodedBody> value;
+  bool refreshing = false;
+  uint64_t generation = 0;
   shared_ptr<const EncodedBody> get() {
     string current = trendVersionCache.get(1, [] {
       auto latest = query(
           "SELECT COALESCE(max(updated)::text,'') FROM tracker_trends");
       return latest.rows() ? latest.text(0, 0) : string();
     });
-    lock_guard lock(m);
-    if (value && current == version)
-      return value;
-    auto rows = query("SELECT gym_id,payload FROM tracker_trends");
-    J data = J::object();
-    for (int i = 0; i < rows.rows(); i++)
-      data[rows.text(i, 0)] = J::parse(rows.text(i, 1));
-    version = current;
-    value = make_shared<EncodedBody>(okJson(data).dump());
-    return value;
+    bool refresh = false;
+    uint64_t gen = 0;
+    shared_ptr<const EncodedBody> result;
+    {
+      lock_guard lock(m);
+      if (value && current == version)
+        return value;
+      if (!value) {
+        auto rows = query("SELECT gym_id,payload FROM tracker_trends");
+        J data = J::object();
+        for (int i = 0; i < rows.rows(); i++)
+          data[rows.text(i, 0)] = J::parse(rows.text(i, 1));
+        version = current;
+        value = make_shared<EncodedBody>(okJson(data).dump());
+        return value;
+      }
+      result = value;
+      if (!refreshing) {
+        refreshing = true;
+        refresh = true;
+        gen = generation;
+      }
+    }
+    if (refresh) {
+      thread([this, gen, current] {
+        try {
+          auto rows = query("SELECT gym_id,payload FROM tracker_trends");
+          J data = J::object();
+          for (int i = 0; i < rows.rows(); i++)
+            data[rows.text(i, 0)] = J::parse(rows.text(i, 1));
+          auto next = make_shared<EncodedBody>(okJson(data).dump());
+          lock_guard lock(m);
+          if (gen != generation)
+            return;
+          value = move(next);
+          version = current;
+          refreshing = false;
+        } catch (...) {
+          lock_guard lock(m);
+          if (gen == generation)
+            refreshing = false;
+        }
+      }).detach();
+    }
+    return result;
   }
-  void clear() {
+  void invalidate() {
     lock_guard lock(m);
+    generation++;
     version.clear();
-    value.reset();
+    refreshing = false;
   }
 } trendsAllCache;
 mutex trendByIdLock;
@@ -180,7 +259,7 @@ void clearDataCaches() {
     snapshotText.reset();
     latestText.reset();
   }
-  replayCache.clear();
+  replayCache.invalidate();
   {
     lock_guard lock(dayLock);
     dayCache.clear();
@@ -189,7 +268,7 @@ void clearDataCaches() {
 
 void clearTrendCaches() {
   trendVersionCache.clear();
-  trendsAllCache.clear();
+  trendsAllCache.invalidate();
   lock_guard lock(trendByIdLock);
   trendByIdCache.clear();
 }
