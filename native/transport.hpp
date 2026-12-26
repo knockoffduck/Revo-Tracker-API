@@ -14,10 +14,38 @@
 #include <shared_mutex>
 #include <sstream>
 #include <vector>
+#include <zlib.h>
 using namespace std;
 using J = nlohmann::json;
 namespace fs = std::filesystem;
 using namespace std::chrono_literals;
+
+// Precompute gzip once per cache entry; cpp-httplib otherwise recompresses
+// multi-megabyte JSON bodies on every request.
+string gzipCompress(const string &input) {
+  z_stream stream{};
+  if (deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16, 8,
+                   Z_DEFAULT_STRATEGY) != Z_OK)
+    throw runtime_error("gzip init failed");
+  uLong bound = deflateBound(&stream, input.size());
+  string out(bound, '\0');
+  stream.next_in = reinterpret_cast<Bytef *>(const_cast<char *>(input.data()));
+  stream.avail_in = input.size();
+  stream.next_out = reinterpret_cast<Bytef *>(out.data());
+  stream.avail_out = out.size();
+  int rc = deflate(&stream, Z_FINISH);
+  deflateEnd(&stream);
+  if (rc != Z_STREAM_END)
+    throw runtime_error("gzip compression failed");
+  out.resize(stream.total_out);
+  return out;
+}
+struct EncodedBody {
+  string raw;
+  string gzip;
+  explicit EncodedBody(string body)
+      : raw(move(body)), gzip(gzipCompress(raw)) {}
+};
 
 string env(const char *k, string fallback = "") {
   auto v = getenv(k);

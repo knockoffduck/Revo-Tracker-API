@@ -23,29 +23,6 @@ void warmDataCaches() {
   }
 }
 
-bool allowsGzip(const string &accepted) {
-  istringstream list(accepted);
-  string item;
-  while (getline(list, item, ',')) {
-    item = trimCollapse(item);
-    auto semi = item.find(';');
-    string name = trimCollapse(item.substr(0, semi));
-    if (name != "gzip")
-      continue;
-    if (semi == string::npos)
-      return true;
-    auto q = item.find("q=", semi);
-    if (q == string::npos)
-      return true;
-    try {
-      return stod(item.substr(q + 2)) > 0;
-    } catch (...) {
-      return true;
-    }
-  }
-  return false;
-}
-
 // cpp-httplib 0.14 compresses Brotli at the encoder's default quality 11,
 // which takes seconds on the multi-megabyte trends payload. Prefer gzip when
 // the client accepts both; gzip is 30-100x cheaper for similar wire sizes.
@@ -86,37 +63,32 @@ void handle(const Req &q, Res &r) {
     if (op == "health")
       return rawReply(r, "API Home", "text/plain");
     if (op == "snapshot")
-      return rawReply(r, snapshotJson(), "application/json");
+      return encodedReply(r, q, *snapshotJson(), "application/json");
     if (op == "counter")
       return rawReply(r, counterJson(), "application/json");
     if (op == "replay") {
       r.set_header("Cache-Control", "public, max-age=60");
-      return rawReply(r, replayJson(), "application/json");
+      return encodedReply(r, q, *replayJson(), "application/json");
     }
     if (op == "latest")
-      return rawReply(r, latestJson(), "application/json");
+      return encodedReply(r, q, *latestJson(), "application/json");
     if (op == "trends")
-      return rawReply(r, trendsAllJson(), "application/json");
+      return encodedReply(r, q, *trendsAllJson(), "application/json");
     if (op == "gym-trends") {
-      string id = q.path.substr(13);
-      string out = gymTrendJson(id);
-      J parsed = J::parse(out);
-      if (parsed.value("message", "") == "Failed")
-        return jsonReply(r, parsed, 404);
-      return rawReply(r, out, "application/json");
+      auto result = gymTrendJson(q.path.substr(13));
+      if (result.status != 200)
+        return rawReply(r, result.body->raw, "application/json", result.status);
+      return encodedReply(r, q, *result.body, "application/json");
     }
     if (op == "day") {
       string rest = q.path.substr(6);
       auto slash = rest.find('/');
       string id = rest.substr(0, slash);
       string date = rest.substr(slash + 1);
-      string out = dayJson(id, date);
-      if (out.empty())
-        return jsonReply(r, {{"message", "Not found"}}, 404);
-      J parsed = J::parse(out);
-      if (parsed.contains("error"))
-        return jsonReply(r, parsed, 400);
-      return rawReply(r, out, "application/json");
+      auto result = dayJson(id, date);
+      if (result.status != 200)
+        return rawReply(r, result.body->raw, "application/json", result.status);
+      return encodedReply(r, q, *result.body, "application/json");
     }
     if (op == "scrape" || op == "enrich") {
       bool enrich = op == "enrich";
@@ -242,7 +214,7 @@ void handle(const Req &q, Res &r) {
     if (op == "latest-stream") {
       return sseJob(r, [](function<void(J)> send) {
         send({{"type", "progress"}, {"phase", "fetching"}, {"percent", 100}});
-        J latest = J::parse(latestJson());
+        J latest = J::parse(latestJson()->raw);
         return J({{"success", true}, {"message", "Latest"}, {"data", latest["data"]}});
       });
     }
