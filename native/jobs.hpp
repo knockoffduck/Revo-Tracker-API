@@ -327,8 +327,7 @@ struct TrendsAllCache {
     refreshing = false;
   }
 } trendsAllCache;
-mutex trendByIdLock;
-map<string, pair<time_t, CachedJson>> trendByIdCache;
+KeyedJsonCache trendByIdCache(2000);
 KeyedJsonCache dayCache(5000);
 // Per-UTC-day trend aggregates (sum of members, sample count) keyed by slot
 // index. Complete UTC days are reused by later trend runs; yesterday and the
@@ -355,7 +354,6 @@ void clearDataCaches() {
 void clearTrendCaches() {
   trendVersionCache.clear();
   trendsAllCache.invalidate();
-  lock_guard lock(trendByIdLock);
   trendByIdCache.clear();
 }
 
@@ -463,32 +461,21 @@ shared_ptr<const EncodedBody> trendsAllJson() {
   return trendsAllCache.get();
 }
 CachedJson gymTrendJson(const string &id) {
-  {
-    lock_guard lock(trendByIdLock);
-    auto it = trendByIdCache.find(id);
-    if (it != trendByIdCache.end() && it->second.first > time(nullptr))
-      return it->second.second;
-  }
-  auto rows = query("SELECT payload FROM tracker_trends WHERE gym_id=$1", {id});
-  string out;
-  int status = 200;
-  if (!rows.rows()) {
-    status = 404;
-    out = J({{"message", "Failed"},
-             {"error", "No trend data found for gym " + id +
-                           ". Run /gyms/trends/generate first."}})
-              .dump();
-  } else {
-    out = okJson(J::parse(rows.text(0, 0))).dump();
-  }
-  CachedJson result{status, make_shared<EncodedBody>(move(out))};
-  {
-    lock_guard lock(trendByIdLock);
-    if (trendByIdCache.size() > 2000)
-      trendByIdCache.clear();
-    trendByIdCache[id] = {time(nullptr) + 60, result};
-  }
-  return result;
+  return trendByIdCache.get(id, 60, [id] {
+    auto rows = query("SELECT payload FROM tracker_trends WHERE gym_id=$1", {id});
+    string out;
+    int status = 200;
+    if (!rows.rows()) {
+      status = 404;
+      out = J({{"message", "Failed"},
+               {"error", "No trend data found for gym " + id +
+                             ". Run /gyms/trends/generate first."}})
+                .dump();
+    } else {
+      out = okJson(J::parse(rows.text(0, 0))).dump();
+    }
+    return CachedJson{status, make_shared<EncodedBody>(move(out))};
+  });
 }
 CachedJson dayJson(const string &id, const string &date) {
   string key = id + "/" + date;
