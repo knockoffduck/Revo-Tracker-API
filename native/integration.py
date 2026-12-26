@@ -104,7 +104,12 @@ with tempfile.TemporaryDirectory() as cwd:
             except OSError:
                 time.sleep(.05)
         assert get("/snapshot", 503)
-        assert get("/gyms/counter-status")["reachable"] is True
+        for _ in range(100):
+            counter = get("/gyms/counter-status")
+            if isinstance(counter, dict) and counter.get("reachable") is True:
+                break
+            time.sleep(.05)
+        assert isinstance(counter, dict) and counter["reachable"] is True
         get("/admin/health", 401)
         assert get("/admin/health?token=test")["success"]
         assert get("/admin/performance?token=test")["requests"] >= 1
