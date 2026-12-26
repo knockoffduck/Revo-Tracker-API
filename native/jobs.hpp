@@ -261,6 +261,8 @@ mutex snapshotLock;
 string snapshotCaptured;
 shared_ptr<const EncodedBody> snapshotText;
 shared_ptr<const EncodedBody> latestText;
+bool snapshotRefreshing = false;
+uint64_t snapshotGeneration = 0;
 atomic<long long> replayUntil{0};
 struct TrendsAllCache {
   mutex m;
@@ -344,9 +346,11 @@ void clearDataCaches() {
   snapshotVersionCache.clear();
   {
     lock_guard lock(snapshotLock);
+    snapshotGeneration++;
     snapshotCaptured.clear();
     snapshotText.reset();
     latestText.reset();
+    snapshotRefreshing = false;
   }
   replayCache.invalidate();
   dayCache.clear();
@@ -413,7 +417,9 @@ pair<string, string> loadSnapshotBundle(const string &captured) {
 }
 // Snapshot rows are immutable per captured timestamp. Key both payloads off the
 // latest captured value so the 27-hour query runs once per scrape, not every 15s,
-// while still detecting writes from another process.
+// while still detecting writes from another process. Once a bundle exists, a
+// newly captured timestamp is rebuilt in the background while requests keep
+// serving the previous bundle instead of blocking on the 27-hour query.
 shared_ptr<const EncodedBody> cachedSnapshot(bool latest) {
   string captured = snapshotVersionCache.get(1, [] {
     auto rows = query(
@@ -422,14 +428,47 @@ shared_ptr<const EncodedBody> cachedSnapshot(bool latest) {
       throw runtime_error("Awaiting first import");
     return rows.text(0, 0);
   });
-  lock_guard lock(snapshotLock);
-  if (snapshotCaptured != captured || !snapshotText) {
-    auto [snapshot, latestJson] = loadSnapshotBundle(captured);
-    snapshotText = make_shared<EncodedBody>(move(snapshot));
-    latestText = make_shared<EncodedBody>(move(latestJson));
-    snapshotCaptured = captured;
+  shared_ptr<const EncodedBody> result;
+  bool refresh = false;
+  uint64_t generation = 0;
+  {
+    lock_guard lock(snapshotLock);
+    if (!snapshotText) {
+      auto [snapshot, latestJson] = loadSnapshotBundle(captured);
+      snapshotText = make_shared<EncodedBody>(move(snapshot));
+      latestText = make_shared<EncodedBody>(move(latestJson));
+      snapshotCaptured = captured;
+      snapshotRefreshing = false;
+      return latest ? latestText : snapshotText;
+    }
+    if (snapshotCaptured == captured)
+      return latest ? latestText : snapshotText;
+    result = latest ? latestText : snapshotText;
+    if (!snapshotRefreshing) {
+      snapshotRefreshing = true;
+      refresh = true;
+      generation = snapshotGeneration;
+    }
   }
-  return latest ? latestText : snapshotText;
+  if (refresh) {
+    thread([captured, generation] {
+      try {
+        auto [snapshot, latestJson] = loadSnapshotBundle(captured);
+        lock_guard lock(snapshotLock);
+        if (generation != snapshotGeneration)
+          return;
+        snapshotText = make_shared<EncodedBody>(move(snapshot));
+        latestText = make_shared<EncodedBody>(move(latestJson));
+        snapshotCaptured = captured;
+        snapshotRefreshing = false;
+      } catch (...) {
+        lock_guard lock(snapshotLock);
+        if (generation == snapshotGeneration)
+          snapshotRefreshing = false;
+      }
+    }).detach();
+  }
+  return result;
 }
 shared_ptr<const EncodedBody> snapshotJson() { return cachedSnapshot(false); }
 shared_ptr<const EncodedBody> latestJson() { return cachedSnapshot(true); }
