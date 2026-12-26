@@ -291,9 +291,13 @@ extern "C" uint8_t tracker_run(const uint8_t *data, size_t len) try {
   sigaddset(&signals, SIGINT);
   pthread_sigmask(SIG_BLOCK, &signals, nullptr);
   httplib::Server server;
-  server.new_task_queue = [] { return new httplib::ThreadPool(32); };
+  // Worker threads stay bound to idle keep-alive sockets; 32 threads stalled
+  // extra clients for the full 5 s keep-alive timeout. 64 stays below the
+  // default PostgreSQL max_connections once the web pool is counted.
+  server.new_task_queue = [] { return new httplib::ThreadPool(64); };
   server.set_tcp_nodelay(true);
   server.set_keep_alive_max_count(100000);
+  server.set_keep_alive_timeout(1);
   server.set_payload_max_length(1024 * 1024);
   server.set_pre_routing_handler([](const Req &q, Res &r) {
     string origin = q.get_header_value("Origin");
