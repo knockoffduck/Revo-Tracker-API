@@ -41,47 +41,72 @@ struct CachedString {
     expires = 0;
   }
 };
-CachedString replayCache, counterCache;
+struct CachedBody {
+  mutex m;
+  shared_ptr<const EncodedBody> value;
+  time_t expires = 0;
+  shared_ptr<const EncodedBody> get(int ttl, const function<string()> &load) {
+    lock_guard lock(m);
+    auto now = time(nullptr);
+    if (!value || expires <= now) {
+      value = make_shared<EncodedBody>(load());
+      expires = now + ttl;
+    }
+    return value;
+  }
+  void clear() {
+    lock_guard lock(m);
+    value.reset();
+    expires = 0;
+  }
+};
+struct CachedJson {
+  int status = 200;
+  shared_ptr<const EncodedBody> body;
+};
+CachedString counterCache;
+CachedBody replayCache;
 mutex snapshotLock;
 string snapshotCaptured;
-string snapshotText;
-string latestText;
+shared_ptr<const EncodedBody> snapshotText;
+shared_ptr<const EncodedBody> latestText;
 atomic<long long> replayUntil{0};
 struct TrendsAllCache {
   mutex m;
-  string version, value;
-  string get() {
+  string version;
+  shared_ptr<const EncodedBody> value;
+  shared_ptr<const EncodedBody> get() {
     auto latest = query(
         "SELECT COALESCE(max(updated)::text,'') FROM tracker_trends");
     string current = latest.rows() ? latest.text(0, 0) : "";
     lock_guard lock(m);
-    if (!value.empty() && current == version)
+    if (value && current == version)
       return value;
     auto rows = query("SELECT gym_id,payload FROM tracker_trends");
     J data = J::object();
     for (int i = 0; i < rows.rows(); i++)
       data[rows.text(i, 0)] = J::parse(rows.text(i, 1));
     version = current;
-    value = okJson(data).dump();
+    value = make_shared<EncodedBody>(okJson(data).dump());
     return value;
   }
   void clear() {
     lock_guard lock(m);
     version.clear();
-    value.clear();
+    value.reset();
   }
 } trendsAllCache;
 mutex trendByIdLock;
-map<string, pair<time_t, string>> trendByIdCache;
+map<string, pair<time_t, CachedJson>> trendByIdCache;
 mutex dayLock;
-map<string, pair<time_t, string>> dayCache;
+map<string, pair<time_t, CachedJson>> dayCache;
 
 void clearDataCaches() {
   {
     lock_guard lock(snapshotLock);
     snapshotCaptured.clear();
-    snapshotText.clear();
-    latestText.clear();
+    snapshotText.reset();
+    latestText.reset();
   }
   replayCache.clear();
   {
@@ -151,24 +176,24 @@ pair<string, string> loadSnapshotBundle(const string &captured) {
 // Snapshot rows are immutable per captured timestamp. Key both payloads off the
 // latest captured value so the 27-hour query runs once per scrape, not every 15s,
 // while still detecting writes from another process.
-string cachedSnapshot(bool latest) {
+shared_ptr<const EncodedBody> cachedSnapshot(bool latest) {
   auto rows = query(
       "SELECT captured FROM tracker_snapshot ORDER BY captured DESC LIMIT 1");
   if (!rows.rows())
     throw runtime_error("Awaiting first import");
   string captured = rows.text(0, 0);
   lock_guard lock(snapshotLock);
-  if (snapshotCaptured != captured || snapshotText.empty()) {
+  if (snapshotCaptured != captured || !snapshotText) {
     auto [snapshot, latestJson] = loadSnapshotBundle(captured);
-    snapshotText = move(snapshot);
-    latestText = move(latestJson);
+    snapshotText = make_shared<EncodedBody>(move(snapshot));
+    latestText = make_shared<EncodedBody>(move(latestJson));
     snapshotCaptured = captured;
   }
   return latest ? latestText : snapshotText;
 }
-string snapshotJson() { return cachedSnapshot(false); }
-string latestJson() { return cachedSnapshot(true); }
-string replayJson() {
+shared_ptr<const EncodedBody> snapshotJson() { return cachedSnapshot(false); }
+shared_ptr<const EncodedBody> latestJson() { return cachedSnapshot(true); }
+shared_ptr<const EncodedBody> replayJson() {
   return replayCache.get(60, [] {
     time_t until = (time(nullptr) - 120) / 1800 * 1800;
     replayUntil = (long long)until * 1000;
@@ -194,10 +219,10 @@ string replayJson() {
   });
 }
 
-string trendsAllJson() {
+shared_ptr<const EncodedBody> trendsAllJson() {
   return trendsAllCache.get();
 }
-string gymTrendJson(const string &id) {
+CachedJson gymTrendJson(const string &id) {
   {
     lock_guard lock(trendByIdLock);
     auto it = trendByIdCache.find(id);
@@ -206,22 +231,26 @@ string gymTrendJson(const string &id) {
   }
   auto rows = query("SELECT payload FROM tracker_trends WHERE gym_id=$1", {id});
   string out;
-  if (!rows.rows())
+  int status = 200;
+  if (!rows.rows()) {
+    status = 404;
     out = J({{"message", "Failed"},
              {"error", "No trend data found for gym " + id +
                            ". Run /gyms/trends/generate first."}})
               .dump();
-  else
+  } else {
     out = okJson(J::parse(rows.text(0, 0))).dump();
+  }
+  CachedJson result{status, make_shared<EncodedBody>(move(out))};
   {
     lock_guard lock(trendByIdLock);
     if (trendByIdCache.size() > 2000)
       trendByIdCache.clear();
-    trendByIdCache[id] = {time(nullptr) + 60, out};
+    trendByIdCache[id] = {time(nullptr) + 60, result};
   }
-  return out;
+  return result;
 }
-string dayJson(const string &id, const string &date) {
+CachedJson dayJson(const string &id, const string &date) {
   string key = id + "/" + date;
   {
     lock_guard lock(dayLock);
@@ -245,12 +274,15 @@ string dayJson(const string &id, const string &date) {
   if (!validDate) {
     auto rows = query("SELECT 1 FROM tracker_gym WHERE id=$1", {id});
     if (!rows.rows())
-      return "";
-    return J({{"error", "Invalid date"}}).dump();
+      return {404, make_shared<EncodedBody>(
+                       J({{"message", "Not found"}}).dump())};
+    return {400, make_shared<EncodedBody>(
+                     J({{"error", "Invalid date"}}).dump())};
   }
   auto gym = query("SELECT timezone FROM tracker_gym WHERE id=$1", {id});
   if (!gym.rows())
-    return "";
+    return {404, make_shared<EncodedBody>(
+                     J({{"message", "Not found"}}).dump())};
   string zone = gym.text(0, 0);
   auto rows = query(
       "SELECT to_char(captured AT TIME ZONE $1,'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') "
@@ -266,14 +298,15 @@ string dayJson(const string &id, const string &date) {
   J payload = trend.rows() && !trend.null(0, 0)
                   ? J::parse(trend.text(0, 0))
                   : J::array();
-  string out = J({{"rows", list}, {"trends", payload}}).dump();
+  CachedJson result{200, make_shared<EncodedBody>(
+                             J({{"rows", list}, {"trends", payload}}).dump())};
   {
     lock_guard lock(dayLock);
     if (dayCache.size() > 5000)
       dayCache.clear();
-    dayCache[key] = {time(nullptr) + 60, out};
+    dayCache[key] = {time(nullptr) + 60, result};
   }
-  return out;
+  return result;
 }
 
 J checkCounter() {

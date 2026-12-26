@@ -14,6 +14,42 @@ void rawReply(Res &r, const string &body, const string &type, int status = 200) 
   r.set_header("Vary", "Accept-Encoding");
   r.set_content(body, type.c_str());
 }
+bool allowsGzip(const string &accepted) {
+  istringstream list(accepted);
+  string item;
+  while (getline(list, item, ',')) {
+    item = trimCollapse(item);
+    auto semi = item.find(';');
+    string name = trimCollapse(item.substr(0, semi));
+    if (name != "gzip")
+      continue;
+    if (semi == string::npos)
+      return true;
+    auto q = item.find("q=", semi);
+    if (q == string::npos)
+      return true;
+    try {
+      return stod(item.substr(q + 2)) > 0;
+    } catch (...) {
+      return true;
+    }
+  }
+  return false;
+}
+void encodedReply(Res &r, const Req &q, const EncodedBody &body,
+                  const string &type, int status = 200) {
+  r.status = status;
+  r.set_header("Vary", "Accept-Encoding");
+  if (allowsGzip(q.get_header_value("Accept-Encoding"))) {
+    // The body is already gzip; stop cpp-httplib from compressing it again.
+    auto &headers = const_cast<Req &>(q).headers;
+    headers.erase("Accept-Encoding");
+    r.set_header("Content-Encoding", "gzip");
+    r.set_content(body.gzip, type.c_str());
+  } else {
+    r.set_content(body.raw, type.c_str());
+  }
+}
 string param(const Req &q, string name, string fallback = "") {
   return q.has_param(name) ? q.get_param_value(name) : fallback;
 }
