@@ -23,7 +23,43 @@ void warmDataCaches() {
   }
 }
 
+bool allowsGzip(const string &accepted) {
+  istringstream list(accepted);
+  string item;
+  while (getline(list, item, ',')) {
+    item = trimCollapse(item);
+    auto semi = item.find(';');
+    string name = trimCollapse(item.substr(0, semi));
+    if (name != "gzip")
+      continue;
+    if (semi == string::npos)
+      return true;
+    auto q = item.find("q=", semi);
+    if (q == string::npos)
+      return true;
+    try {
+      return stod(item.substr(q + 2)) > 0;
+    } catch (...) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// cpp-httplib 0.14 compresses Brotli at the encoder's default quality 11,
+// which takes seconds on the multi-megabyte trends payload. Prefer gzip when
+// the client accepts both; gzip is 30-100x cheaper for similar wire sizes.
+void preferGzip(const Req &q) {
+  const auto accepted = q.get_header_value("Accept-Encoding");
+  if (accepted.find("br") == string::npos || !allowsGzip(accepted))
+    return;
+  auto &headers = const_cast<Req &>(q).headers;
+  headers.erase("Accept-Encoding");
+  headers.emplace("Accept-Encoding", "gzip");
+}
+
 void handle(const Req &q, Res &r) {
+  preferGzip(q);
   uint8_t buf[80];
   auto n = rv_route((const uint8_t *)q.method.data(), q.method.size(),
                     (const uint8_t *)q.path.data(), q.path.size(), buf,
