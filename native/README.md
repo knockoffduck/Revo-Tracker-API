@@ -18,7 +18,7 @@ The service uses PostgreSQL only (`REVO_PG` or `DATABASE_URL`). The schema is `m
 - `tracker_trends`: seven-day 96-slot payload per gym.
 - `tracker_state`: `updated_stats`, `open_gyms` directory cache and `audit_reports`.
 
-The service keeps a 15-second in-memory cache of the serialised snapshot and latest-stats response, a 60-second replay/trends/day cache, and a 30-minute counter cache. Cache entries are cleared after scrapes and trend generation.
+The service keeps an in-memory snapshot/latest cache keyed by the latest captured timestamp, a 60-second replay/trends/day cache, and a 30-minute counter health cache refreshed in the background. `/gyms/counter-status` returns `null` until the first check completes and never waits on the upstream portal. Cache entries are cleared after scrapes and trend generation.
 
 ## Configuration
 

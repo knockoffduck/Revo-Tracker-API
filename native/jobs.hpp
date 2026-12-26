@@ -22,23 +22,58 @@ struct Zone {
   }
 };
 
+// Stale-while-revalidate cache for upstream checks. The first request returns
+// null immediately while a background check runs, and later requests serve
+// the previous value while one refresh is in flight. A slow or down portal
+// must never hold the request thread pool on a mutex.
 struct CachedString {
   mutex m;
-  string value;
+  string value = "null";
   time_t expires = 0;
+  bool refreshing = false;
+  uint64_t generation = 0;
   string get(int ttl, const function<string()> &load) {
-    lock_guard lock(m);
-    auto now = time(nullptr);
-    if (value.empty() || expires <= now) {
-      value = load();
-      expires = now + ttl;
+    bool refresh = false;
+    uint64_t gen;
+    string current;
+    {
+      lock_guard lock(m);
+      current = value;
+      gen = generation;
+      if (expires <= time(nullptr) && !refreshing) {
+        refreshing = true;
+        refresh = true;
+      }
     }
-    return value;
+    if (refresh) {
+      thread([this, ttl, load, gen] {
+        string next;
+        bool ok = false;
+        try {
+          next = load();
+          ok = true;
+        } catch (...) {
+        }
+        lock_guard lock(m);
+        if (gen != generation)
+          return;
+        if (ok) {
+          value = move(next);
+          expires = time(nullptr) + ttl;
+        } else {
+          expires = time(nullptr) + 60;
+        }
+        refreshing = false;
+      }).detach();
+    }
+    return current;
   }
   void clear() {
     lock_guard lock(m);
-    value.clear();
+    generation++;
+    value = "null";
     expires = 0;
+    refreshing = false;
   }
 };
 struct CachedBody {
@@ -333,6 +368,8 @@ J checkCounter() {
           {"checkedAt", stampms()}};
 }
 string counterJson() {
+  // Counter health is advisory; never block API/web requests on the external
+  // portal probe that refreshes this cache.
   return counterCache.get(1800, [] { return checkCounter().dump(); });
 }
 
