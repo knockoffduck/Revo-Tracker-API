@@ -6,10 +6,12 @@ using Res = httplib::Response;
 
 void jsonReply(Res &r, const J &data, int status = 200) {
   r.status = status;
+  r.set_header("Vary", "Accept-Encoding");
   r.set_content(data.dump(), "application/json");
 }
 void rawReply(Res &r, const string &body, const string &type, int status = 200) {
   r.status = status;
+  r.set_header("Vary", "Accept-Encoding");
   r.set_content(body, type.c_str());
 }
 string param(const Req &q, string name, string fallback = "") {
