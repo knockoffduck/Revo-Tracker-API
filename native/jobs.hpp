@@ -100,6 +100,15 @@ mutex trendByIdLock;
 map<string, pair<time_t, CachedJson>> trendByIdCache;
 mutex dayLock;
 map<string, pair<time_t, CachedJson>> dayCache;
+// Per-UTC-day trend aggregates (sum of members, sample count) keyed by slot
+// index. Complete UTC days are reused by later trend runs; yesterday and the
+// boundary days are always queried fresh. Set REBUILD_TRENDS=1 after historical
+// corrections older than yesterday.
+using TrendDayGyms =
+    map<string, map<uint32_t, pair<uint64_t, uint64_t>>>;
+map<long long, TrendDayGyms> trendDayCache;
+set<string> trendCacheGyms;
+mutex trendGenerationLock;
 
 void clearDataCaches() {
   {
@@ -330,53 +339,138 @@ string counterJson() {
 J generateTrends(int days, J selected = J::array()) {
   if (days < 1 || days > 3660)
     throw runtime_error("Lookback must be 1–3660 days");
-  string cutoff = stamp(time(nullptr) - days * 86400L,
-                        "%Y-%m-%dT%H:%M:%S.000Z");
+  lock_guard generationLock(trendGenerationLock);
+  bool useCache = days <= 400;
+  bool rebuild = env("REBUILD_TRENDS") == "1";
+  if (rebuild) {
+    trendDayCache.clear();
+  }
+  auto now = time(nullptr);
+  auto cutoffTime = now - (long long)days * 86400LL;
+  auto cutoff = stamp(cutoffTime, "%Y-%m-%dT%H:%M:%S.000Z");
   auto gymResult = query("SELECT id FROM tracker_gym WHERE active=true ORDER BY name");
   vector<string> gyms;
+  set<string> activeIds;
   set<string> wanted;
   for (auto &id : selected)
     if (id.is_string())
       wanted.insert(id.get<string>());
   for (int i = 0; i < gymResult.rows(); i++) {
     string id = gymResult.text(i, 0);
+    activeIds.insert(id);
     if (wanted.empty() || wanted.count(id))
       gyms.push_back(id);
+  }
+  if (useCache && activeIds != trendCacheGyms) {
+    trendDayCache.clear();
+    trendCacheGyms = activeIds;
   }
   map<string, array<uint64_t, 1344>> totals;
   for (auto &id : gyms) {
     array<uint64_t, 1344> empty{};
     totals[id] = empty;
   }
+  const long long DAY = 86400;
+  long long startDay = ((long long)cutoffTime / DAY) * DAY;
+  long long endDay = ((long long)now / DAY) * DAY;
+  if (useCache) {
+    for (auto it = trendDayCache.begin(); it != trendDayCache.end();) {
+      if (it->first < startDay)
+        it = trendDayCache.erase(it);
+      else
+        ++it;
+    }
+  }
   string sql =
-      "SELECT r.gym_id, extract(dow FROM ts)::int AS dow,"
+      "SELECT r.gym_id,"
+      " ((extract(epoch FROM r.captured)::bigint / 86400) * 86400) AS day,"
+      " extract(dow FROM ts)::int AS dow,"
       " to_char(date_trunc('hour', ts) + floor(extract(minute FROM ts)/15)::int"
       " * interval '15 minutes', 'HH24:MI') AS slot,"
-      " round(avg(r.members))::int AS average, count(*)::int AS sample"
-      " FROM (SELECT r.gym_id, r.captured AT TIME ZONE g.timezone AS ts, r.members"
-      "   FROM tracker_reading r JOIN tracker_gym g ON g.id=r.gym_id"
-      "   WHERE r.captured >= $1::timestamptz AND r.members > 0 AND g.active=true"
-      " ) r GROUP BY 1,2,3";
-  vector<optional<string>> params{cutoff};
-  auto rows = query(sql, params);
-  int skipped = 0;
-  for (int i = 0; i < rows.rows(); i++) {
-    string id = rows.text(i, 0);
-    auto it = totals.find(id);
-    if (it == totals.end()) {
-      skipped++;
-      continue;
+      " sum(r.members)::bigint AS members, count(*)::int AS sample"
+      " FROM (SELECT r.gym_id, r.captured, r.captured AT TIME ZONE g.timezone AS ts,"
+      "   r.members FROM tracker_reading r JOIN tracker_gym g ON g.id=r.gym_id"
+      "   WHERE r.captured >= $1::timestamptz AND r.captured < $2::timestamptz"
+      "     AND r.members > 0 AND g.active=true"
+      " ) r GROUP BY 1,2,3,4";
+  vector<pair<long long, long long>> ranges;
+  long long firstEnd = startDay + DAY;
+  long long recentStart = endDay - DAY;
+  if (!useCache || firstEnd >= recentStart) {
+    ranges.push_back({cutoffTime, (long long)now + 1});
+  } else {
+    ranges.push_back({cutoffTime, firstEnd});
+    long long spanStart = -1;
+    for (long long d = firstEnd; d < recentStart; d += DAY) {
+      if (trendDayCache.find(d) == trendDayCache.end()) {
+        if (spanStart < 0)
+          spanStart = d;
+      } else if (spanStart >= 0) {
+        ranges.push_back({spanStart, d});
+        spanStart = -1;
+      }
     }
-    int dow = rows.num(i, 1);
-    string slot = rows.text(i, 2);
-    int hour = stoi(slot.substr(0, 2));
-    int minute = stoi(slot.substr(3, 2));
-    int avg = rows.num(i, 3);
-    int sample = rows.num(i, 4);
-    size_t index = (dow * 96 + hour * 4 + minute / 15) * 2;
-    if (index + 1 < 1344 && avg > 0 && sample > 0) {
-      it->second[index] += (uint64_t)avg * sample;
-      it->second[index + 1] += sample;
+    if (spanStart >= 0)
+      ranges.push_back({spanStart, recentStart});
+    ranges.push_back({recentStart, (long long)now + 1});
+  }
+  if (useCache) {
+    for (long long d = firstEnd; d < recentStart; d += DAY) {
+      auto cached = trendDayCache.find(d);
+      if (cached == trendDayCache.end())
+        continue;
+      for (auto &[id, slots] : cached->second) {
+        auto it = totals.find(id);
+        if (it == totals.end())
+          continue;
+        for (auto &[slot, value] : slots) {
+          size_t index = (size_t)slot * 2;
+          if (index + 1 < 1344) {
+            it->second[index] += value.first;
+            it->second[index + 1] += value.second;
+          }
+        }
+      }
+    }
+  }
+  map<long long, TrendDayGyms> queried;
+  for (auto &[lo, hi] : ranges) {
+    if (lo >= hi)
+      continue;
+    vector<optional<string>> params{
+        stamp((time_t)lo, "%Y-%m-%dT%H:%M:%S.000Z"),
+        stamp((time_t)hi, "%Y-%m-%dT%H:%M:%S.000Z")};
+    auto rows = query(sql, params);
+    for (int i = 0; i < rows.rows(); i++) {
+      string id = rows.text(i, 0);
+      long long day = rows.num(i, 1);
+      int dow = rows.num(i, 2);
+      string slot = rows.text(i, 3);
+      uint64_t members = (uint64_t)rows.num(i, 4);
+      uint64_t sample = (uint64_t)rows.num(i, 5);
+      int hour = stoi(slot.substr(0, 2));
+      int minute = stoi(slot.substr(3, 2));
+      uint32_t slotIndex = (uint32_t)(dow * 96 + hour * 4 + minute / 15);
+      if (slotIndex >= 672 || members == 0 || sample == 0)
+        continue;
+      auto it = totals.find(id);
+      if (it != totals.end()) {
+        size_t index = (size_t)slotIndex * 2;
+        if (index + 1 < 1344) {
+          it->second[index] += members;
+          it->second[index + 1] += sample;
+        }
+      }
+      queried[day][id][slotIndex] = {members, sample};
+    }
+    if (useCache) {
+      for (long long d = (lo / DAY) * DAY; d < hi; d += DAY) {
+        if (d >= lo && d + DAY <= hi) {
+          auto dayIt = queried.find(d);
+          trendDayCache[d] =
+              dayIt == queried.end() ? TrendDayGyms{} : dayIt->second;
+        }
+      }
     }
   }
   J payloads = J::array();
